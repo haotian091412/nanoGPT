@@ -94,10 +94,23 @@ def test_ema_class():
     assert len(ema.shadow) > 0, "EMA shadow weights not initialized"
     print("✓ EMA initialized successfully")
     
-    # Make a training step
+    # Verify EMA shadow weights are initialized to model weights
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert torch.allclose(ema.shadow[name], param.data, atol=1e-10), \
+                f"EMA shadow weight for {name} not initialized to model weight"
+    print("✓ EMA shadow weights initialized to model weights correctly")
+    
+    # Make a training step and verify optimizer step updates weights
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     x = torch.randint(0, 65, (2, 32))
     y = torch.randint(0, 65, (2, 32))
+    
+    # Save weights before optimizer step
+    weights_before_step = {}
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            weights_before_step[name] = param.data.clone()
     
     # Forward pass
     logits, loss = model(x, y)
@@ -105,9 +118,34 @@ def test_ema_class():
     optimizer.step()
     optimizer.zero_grad()
     
+    # Verify optimizer step actually updated weights
+    weights_changed = False
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            if not torch.allclose(param.data, weights_before_step[name], atol=1e-10):
+                weights_changed = True
+                break
+    
+    assert weights_changed, "Optimizer step did not update any weights"
+    print("✓ Optimizer step correctly updated model weights")
+    
+    # Save EMA shadow weights before update
+    shadow_before_update = {}
+    for name in ema.shadow:
+        shadow_before_update[name] = ema.shadow[name].clone()
+    
     # Update EMA
     ema.update()
-    print("✓ EMA updated successfully")
+    
+    # Verify EMA update actually changed shadow weights
+    shadow_changed = False
+    for name in ema.shadow:
+        if not torch.allclose(ema.shadow[name], shadow_before_update[name], atol=1e-10):
+            shadow_changed = True
+            break
+    
+    assert shadow_changed, "EMA update did not change any shadow weights"
+    print("✓ EMA update correctly updated shadow weights")
     
     # Test apply_shadow and restore
     original_weights = {}
@@ -198,11 +236,28 @@ def test_gradient_accumulation():
         x = torch.randint(0, 65, (batch_size * accumulation_steps, 32))
         y = torch.randint(0, 65, (batch_size * accumulation_steps, 32))
         
+        # Save weights before any training
+        weights_before_training = {}
+        for name, param in model1.named_parameters():
+            if param.requires_grad:
+                weights_before_training[name] = param.data.clone()
+        
         # Model1: Train with full batch (no accumulation)
         optimizer1.zero_grad()
         logits, loss = model1(x, y)
         loss.backward()
         optimizer1.step()
+        
+        # Verify optimizer step actually updated weights for model1
+        model1_weights_changed = False
+        for name, param in model1.named_parameters():
+            if param.requires_grad:
+                if not torch.allclose(param.data, weights_before_training[name], atol=1e-10):
+                    model1_weights_changed = True
+                    break
+        
+        assert model1_weights_changed, "Model1 optimizer step did not update any weights"
+        print(f"  ✓ Model1 optimizer step correctly updated weights")
         
         # Model2: Train with gradient accumulation
         optimizer2.zero_grad()
@@ -218,6 +273,17 @@ def test_gradient_accumulation():
             loss_micro.backward()
         
         optimizer2.step()
+        
+        # Verify optimizer step actually updated weights for model2
+        model2_weights_changed = False
+        for name, param in model2.named_parameters():
+            if param.requires_grad:
+                if not torch.allclose(param.data, weights_before_training[name], atol=1e-10):
+                    model2_weights_changed = True
+                    break
+        
+        assert model2_weights_changed, "Model2 optimizer step did not update any weights"
+        print(f"  ✓ Model2 optimizer step correctly updated weights")
         
         # Check that both models have similar weights after one step
         # They might not be exactly identical due to floating point precision
@@ -341,6 +407,17 @@ def test_checkpoint_save_restore():
         # Create EMA
         ema1 = EMA(model1, decay=0.9999, device=device)
         
+        # Save weights before training
+        weights_before_training = {}
+        for name, param in model1.named_parameters():
+            if param.requires_grad:
+                weights_before_training[name] = param.data.clone()
+        
+        # Save EMA shadow weights before training
+        shadow_before_training = {}
+        for name in ema1.shadow:
+            shadow_before_training[name] = ema1.shadow[name].clone()
+        
         # Do some training steps
         for _ in range(5):
             x = torch.randint(0, 65, (2, 32))
@@ -351,6 +428,27 @@ def test_checkpoint_save_restore():
             loss.backward()
             optimizer1.step()
             ema1.update()
+        
+        # Verify optimizer step actually updated weights
+        model1_weights_changed = False
+        for name, param in model1.named_parameters():
+            if param.requires_grad:
+                if not torch.allclose(param.data, weights_before_training[name], atol=1e-10):
+                    model1_weights_changed = True
+                    break
+        
+        assert model1_weights_changed, "Model weights did not change after training"
+        print("✓ Model weights correctly updated during training")
+        
+        # Verify EMA shadow weights actually changed
+        ema1_shadow_changed = False
+        for name in ema1.shadow:
+            if not torch.allclose(ema1.shadow[name], shadow_before_training[name], atol=1e-10):
+                ema1_shadow_changed = True
+                break
+        
+        assert ema1_shadow_changed, "EMA shadow weights did not change after training"
+        print("✓ EMA shadow weights correctly updated during training")
         
         # Save checkpoint
         model_args = {
