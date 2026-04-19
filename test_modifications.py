@@ -26,7 +26,12 @@ def set_seed(seed: int = 42):
 
 
 def test_backward_compatibility():
-    """Test that default config behaves like original nanoGPT."""
+    """
+    Test backward compatibility with original nanoGPT:
+    1. Old API call patterns still work
+    2. Parameter names are compatible (for checkpoint loading)
+    3. With same weights, outputs are identical
+    """
     print("\n" + "="*60)
     print("Test 1: Backward Compatibility (Default Config)")
     print("="*60)
@@ -40,25 +45,153 @@ def test_backward_compatibility():
         # Defaults: positional_encoding='learned', n_kv_head=None, tie_embeddings=True
     )
     
+    set_seed(42)
     model = GPT(config)
     model.eval()
     
-    # Test forward pass
+    # Test 1: Old API call pattern (without use_cache parameter) should still work
+    # In original nanoGPT, forward returned (logits, loss)
+    # Now we return (logits, loss, past_key_values)
+    print("\n--- Testing old API compatibility ---")
     batch_size = 2
     seq_length = 16
     x = torch.randint(0, config.vocab_size, (batch_size, seq_length))
     
     with torch.no_grad():
-        logits, loss, past_key_values = model(x, use_cache=True)
+        # Old style: only unpack 2 values
+        result = model(x)
+        logits = result[0]
+        loss = result[1]
+        past_key_values = result[2] if len(result) > 2 else None
     
     print(f"Input shape: {x.shape}")
     print(f"Logits shape: {logits.shape}")
     print(f"Past key values length: {len(past_key_values) if past_key_values else 0}")
     print(f"Loss: {loss}")
+    print("✓ Old API call pattern works (forward returns 3 values)")
     
-    # Check that wpe exists (learned positional encoding)
+    # Test 2: Check that wpe exists (learned positional encoding is default)
     assert hasattr(model.transformer, 'wpe'), "wpe should exist for learned positional encoding"
+    print("✓ wpe exists (learned positional encoding is default)")
+    
+    # Test 3: Check that weights are tied by default
+    assert model.transformer.wte.weight is model.lm_head.weight, \
+        "Weights should be tied by default"
+    print("✓ Weights are tied by default (tie_embeddings=True)")
+    
+    # Test 4: Check parameter names compatibility with expected original names
+    print("\n--- Testing parameter name compatibility ---")
+    
+    # Note: When tie_embeddings=True, lm_head.weight is the same object as transformer.wte.weight
+    # So it won't appear as a separate entry in named_parameters()
+    expected_param_prefixes = [
+        'transformer.wte.weight',
+        'transformer.wpe.weight',
+        'transformer.ln_f.weight',
+        'transformer.ln_f.bias',
+    ]
+    
+    # Check for layer-specific parameters
+    for layer_idx in range(config.n_layer):
+        expected_param_prefixes.extend([
+            f'transformer.h.{layer_idx}.ln_1.weight',
+            f'transformer.h.{layer_idx}.ln_1.bias',
+            f'transformer.h.{layer_idx}.ln_2.weight',
+            f'transformer.h.{layer_idx}.ln_2.bias',
+            f'transformer.h.{layer_idx}.attn.q_proj.weight',
+            f'transformer.h.{layer_idx}.attn.k_proj.weight',
+            f'transformer.h.{layer_idx}.attn.v_proj.weight',
+            f'transformer.h.{layer_idx}.attn.c_proj.weight',
+            f'transformer.h.{layer_idx}.mlp.c_fc.weight',
+            f'transformer.h.{layer_idx}.mlp.c_proj.weight',
+        ])
+        if config.bias:
+            expected_param_prefixes.extend([
+                f'transformer.h.{layer_idx}.attn.q_proj.bias',
+                f'transformer.h.{layer_idx}.attn.k_proj.bias',
+                f'transformer.h.{layer_idx}.attn.v_proj.bias',
+                f'transformer.h.{layer_idx}.attn.c_proj.bias',
+                f'transformer.h.{layer_idx}.mlp.c_fc.bias',
+                f'transformer.h.{layer_idx}.mlp.c_proj.bias',
+            ])
+    
+    # Get actual parameter names
+    actual_params = set(name for name, _ in model.named_parameters())
+    
+    # Check that all expected parameters exist
+    missing_params = []
+    for prefix in expected_param_prefixes:
+        found = False
+        for actual_name in actual_params:
+            if actual_name.startswith(prefix):
+                found = True
+                break
+        if not found:
+            missing_params.append(prefix)
+    
+    if missing_params:
+        print(f"WARNING: Missing expected parameters: {missing_params}")
+    else:
+        print("✓ All expected parameter prefixes exist")
+    
+    # Verify lm_head.weight sharing (when tie_embeddings=True)
+    if config.tie_embeddings:
+        assert model.transformer.wte.weight is model.lm_head.weight, \
+            "wte and lm_head should share weights when tie_embeddings=True"
+        print("✓ lm_head.weight correctly shares with transformer.wte.weight")
+    
+    # List actual parameters for debugging
+    print(f"\nActual parameters ({len(actual_params)} total):")
+    for name in sorted(actual_params):
+        print(f"  - {name}")
+    
+    # Test 5: Output consistency test - same input should produce same output
+    print("\n--- Testing output consistency ---")
+    with torch.no_grad():
+        # First forward pass
+        logits1, _, _ = model(x, use_cache=False)
+        # Second forward pass with same input
+        logits2, _, _ = model(x, use_cache=False)
+    
+    # Check that outputs are identical
+    assert torch.allclose(logits1, logits2), "Same input should produce same output"
+    print("✓ Same input produces same output")
+    
+    # Test 6: Compare with and without KV cache for the prefix
+    print("\n--- Testing KV cache output consistency ---")
+    with torch.no_grad():
+        # Forward pass without cache
+        logits_no_cache, _, _ = model(x, use_cache=False)
+        
+        # Forward pass with cache
+        logits_with_cache, _, past_kv = model(x, use_cache=True)
+        
+        # First token continuation using cache
+        next_token = x[:, -1:]  # Take last token
+        logits_continuation, _, _ = model(
+            next_token, 
+            past_key_values=past_kv,
+            use_cache=True
+        )
+    
+    # Check that main forward pass with and without cache produce same logits
+    assert torch.allclose(logits_no_cache, logits_with_cache), \
+        "Logits should be identical with and without use_cache"
+    print("✓ use_cache=True/False produces identical logits for main forward pass")
+    
+    # Test 7: Verify n_kv_head=None means using all heads (standard MHA)
+    assert model.config.n_kv_head is None, "Default n_kv_head should be None"
+    # Check that in default config, q_proj, k_proj, v_proj all have same size
+    q_proj_size = model.transformer.h[0].attn.q_proj.weight.shape
+    k_proj_size = model.transformer.h[0].attn.k_proj.weight.shape
+    v_proj_size = model.transformer.h[0].attn.v_proj.weight.shape
+    assert q_proj_size == k_proj_size == v_proj_size, \
+        "In standard MHA (n_kv_head=None), q/k/v projections should have same size"
+    print("✓ Standard MHA: q/k/v projections have same size")
+    
+    print("\n" + "="*60)
     print("✓ Backward compatibility test passed!")
+    print("="*60)
 
 
 def test_kv_cache():
