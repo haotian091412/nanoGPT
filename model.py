@@ -303,28 +303,100 @@ class GPT(nn.Module):
         return mfu
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, top_p=None, 
+                 decoding_strategy='top_k', return_details=False):
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
+        
+        decoding_strategy: 'greedy', 'top_k', 'top_p'
+        return_details: if True, returns (idx, details) where details contains step-by-step info
         """
-        for _ in range(max_new_tokens):
+        details = []
+        for step_idx in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
             idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
             # forward the model to get the logits for the index in the sequence
             logits, _ = self(idx_cond)
             # pluck the logits at the final step and scale by desired temperature
             logits = logits[:, -1, :] / temperature
-            # optionally crop the logits to only the top k options
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
-            # apply softmax to convert logits to (normalized) probabilities
-            probs = F.softmax(logits, dim=-1)
-            # sample from the distribution
-            idx_next = torch.multinomial(probs, num_samples=1)
+            
+            # Store original logits for details
+            original_logits = logits.clone()
+            
+            # Apply decoding strategy
+            if decoding_strategy == 'greedy':
+                # Greedy: select the token with maximum probability
+                probs = F.softmax(logits, dim=-1)
+                # Get top 10 tokens for details
+                top_probs, top_indices = torch.topk(probs, min(10, logits.size(-1)))
+                idx_next = torch.argmax(probs, dim=-1, keepdim=True)
+                selected_prob = probs[0, idx_next[0, 0]].item()
+                
+            elif decoding_strategy == 'top_k':
+                # Top-k: sample from top k tokens
+                if top_k is not None:
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits[logits < v[:, [-1]]] = -float('Inf')
+                
+                probs = F.softmax(logits, dim=-1)
+                # Get top 10 tokens for details
+                top_probs, top_indices = torch.topk(probs, min(10, logits.size(-1)))
+                idx_next = torch.multinomial(probs, num_samples=1)
+                selected_prob = probs[0, idx_next[0, 0]].item()
+                
+            elif decoding_strategy == 'top_p':
+                # Top-p (nucleus sampling): sample from smallest set of tokens with cumulative prob >= top_p
+                probs = F.softmax(logits, dim=-1)
+                
+                if top_p is not None and top_p < 1.0:
+                    # Sort probabilities in descending order
+                    sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
+                    # Compute cumulative probabilities
+                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                    # Find the cutoff index where cumulative probability exceeds top_p
+                    sorted_indices_to_remove = cumulative_probs > top_p
+                    # Shift the indices to the right to keep the first token above threshold
+                    sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+                    sorted_indices_to_remove[..., 0] = 0
+                    
+                    # Create mask for logits
+                    indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+                    logits[indices_to_remove] = -float('Inf')
+                
+                probs = F.softmax(logits, dim=-1)
+                # Get top 10 tokens for details
+                top_probs, top_indices = torch.topk(probs, min(10, logits.size(-1)))
+                idx_next = torch.multinomial(probs, num_samples=1)
+                selected_prob = probs[0, idx_next[0, 0]].item()
+                
+            else:
+                raise ValueError(f"Unknown decoding strategy: {decoding_strategy}")
+            
+            # Record step details
+            if return_details:
+                step_info = {
+                    'step_index': step_idx,
+                    'input_tokens': idx_cond[0].tolist(),
+                    'logits': original_logits[0].tolist(),
+                    'top_tokens': [
+                        {'token_id': int(top_indices[0][i].item()), 
+                         'probability': float(top_probs[0][i].item())}
+                        for i in range(len(top_indices[0]))
+                    ],
+                    'selected_token_id': int(idx_next[0, 0].item()),
+                    'selected_probability': float(selected_prob),
+                    'decoding_strategy': decoding_strategy,
+                    'temperature': temperature,
+                    'top_k': top_k,
+                    'top_p': top_p
+                }
+                details.append(step_info)
+            
             # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
-
+        
+        if return_details:
+            return idx, details
         return idx
