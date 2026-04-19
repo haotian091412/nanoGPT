@@ -29,6 +29,53 @@ from torch.distributed import init_process_group, destroy_process_group
 
 from model import GPTConfig, GPT
 
+
+class EMA:
+    """
+    Exponential Moving Average (EMA) for model parameters.
+    Used for more stable evaluation and better generalization.
+    """
+    def __init__(self, model, decay=0.9999, device=None):
+        self.model = model
+        self.decay = decay
+        self.device = device
+        self.shadow = {}
+        self.backup = {}
+        self.register()
+
+    def register(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                self.shadow[name] = param.data.clone().to(self.device)
+
+    def update(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                assert name in self.shadow
+                new_average = (1.0 - self.decay) * param.data.to(self.device) + self.decay * self.shadow[name]
+                self.shadow[name] = new_average.clone()
+
+    def apply_shadow(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                assert name in self.shadow
+                self.backup[name] = param.data.clone()
+                param.data.copy_(self.shadow[name].to(param.data.device))
+
+    def restore(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                assert name in self.backup
+                param.data.copy_(self.backup[name])
+        self.backup = {}
+
+    def state_dict(self):
+        return {'shadow': self.shadow, 'decay': self.decay}
+
+    def load_state_dict(self, state_dict):
+        self.shadow = state_dict['shadow']
+        self.decay = state_dict['decay']
+
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
 # I/O
@@ -68,6 +115,9 @@ lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
+# EMA settings
+use_ema = True # whether to use exponential moving average of model weights
+ema_decay = 0.9999 # decay factor for EMA
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
@@ -197,6 +247,10 @@ scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
 optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
+# save EMA state before checkpoint is cleared
+ema_state_dict = None
+if init_from == 'resume' and 'ema' in checkpoint:
+    ema_state_dict = checkpoint['ema']
 if init_from == 'resume':
     optimizer.load_state_dict(checkpoint['optimizer'])
 checkpoint = None # free up memory
@@ -211,10 +265,23 @@ if compile:
 if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
 
+# get raw model (unwrap DDP if needed)
+raw_model = model.module if ddp else model # unwrap DDP container if needed
+
+# initialize EMA
+ema = None
+if use_ema and master_process:
+    ema = EMA(raw_model, decay=ema_decay, device=device)
+    if ema_state_dict is not None:
+        ema.load_state_dict(ema_state_dict)
+
 # helps estimate an arbitrarily accurate loss over either split using many batches
 @torch.no_grad()
-def estimate_loss():
+def estimate_loss(use_ema_model=False):
     out = {}
+    # if using EMA, apply shadow weights
+    if use_ema_model and ema is not None:
+        ema.apply_shadow()
     model.eval()
     for split in ['train', 'val']:
         losses = torch.zeros(eval_iters)
@@ -225,6 +292,9 @@ def estimate_loss():
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
+    # restore original weights if EMA was used
+    if use_ema_model and ema is not None:
+        ema.restore()
     return out
 
 # learning rate decay scheduler (cosine with warmup)
@@ -250,7 +320,6 @@ if wandb_log and master_process:
 X, Y = get_batch('train') # fetch the very first batch
 t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
-raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
 while True:
 
@@ -261,18 +330,41 @@ while True:
 
     # evaluate the loss on train/val sets and write checkpoints
     if iter_num % eval_interval == 0 and master_process:
-        losses = estimate_loss()
-        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        # evaluate with original model
+        losses = estimate_loss(use_ema_model=False)
+        # evaluate with EMA model if available
+        ema_losses = None
+        if ema is not None:
+            ema_losses = estimate_loss(use_ema_model=True)
+        
+        # print losses
+        log_str = f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}"
+        if ema_losses is not None:
+            log_str += f", ema_train_loss {ema_losses['train']:.4f}, ema_val_loss {ema_losses['val']:.4f}"
+        print(log_str)
+        
+        # log to wandb if enabled
         if wandb_log:
-            wandb.log({
+            log_dict = {
                 "iter": iter_num,
                 "train/loss": losses['train'],
                 "val/loss": losses['val'],
                 "lr": lr,
                 "mfu": running_mfu*100, # convert to percentage
-            })
-        if losses['val'] < best_val_loss or always_save_checkpoint:
-            best_val_loss = losses['val']
+            }
+            if ema_losses is not None:
+                log_dict["train/ema_loss"] = ema_losses['train']
+                log_dict["val/ema_loss"] = ema_losses['val']
+            wandb.log(log_dict)
+        
+        # determine which loss to use for checkpoint selection (use EMA loss if available)
+        val_loss_for_checkpoint = losses['val']
+        if ema_losses is not None:
+            val_loss_for_checkpoint = ema_losses['val']
+        
+        # save checkpoint if this is the best val loss (or always save if configured)
+        if val_loss_for_checkpoint < best_val_loss or always_save_checkpoint:
+            best_val_loss = val_loss_for_checkpoint
             if iter_num > 0:
                 checkpoint = {
                     'model': raw_model.state_dict(),
@@ -282,7 +374,17 @@ while True:
                     'best_val_loss': best_val_loss,
                     'config': config,
                 }
-                print(f"saving checkpoint to {out_dir}")
+                # save EMA state if available
+                if ema is not None:
+                    checkpoint['ema'] = ema.state_dict()
+                # save losses for reference
+                checkpoint['train_loss'] = losses['train']
+                checkpoint['val_loss'] = losses['val']
+                if ema_losses is not None:
+                    checkpoint['ema_train_loss'] = ema_losses['train']
+                    checkpoint['ema_val_loss'] = ema_losses['val']
+                
+                print(f"saving best checkpoint to {out_dir} (val_loss: {val_loss_for_checkpoint:.4f})")
                 torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
     if iter_num == 0 and eval_only:
         break
@@ -310,6 +412,9 @@ while True:
     # step the optimizer and scaler if training in fp16
     scaler.step(optimizer)
     scaler.update()
+    # update EMA weights if enabled
+    if ema is not None:
+        ema.update()
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
 
@@ -324,7 +429,20 @@ while True:
         if local_iter_num >= 5: # let the training loop settle a bit
             mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
             running_mfu = mfu if running_mfu == -1.0 else 0.9*running_mfu + 0.1*mfu
-        print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%")
+        # calculate progress
+        progress = min(iter_num / max_iters * 100, 100.0)
+        # print enhanced log
+        log_msg = f"iter {iter_num}: loss {lossf:.4f}, lr {lr:.2e}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%, progress {progress:.2f}%"
+        print(log_msg)
+        # log to wandb if enabled
+        if wandb_log:
+            wandb.log({
+                "iter": iter_num,
+                "train/loss_iter": lossf,
+                "lr": lr,
+                "mfu": running_mfu*100,
+                "progress": progress,
+            })
     iter_num += 1
     local_iter_num += 1
 
