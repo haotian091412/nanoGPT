@@ -2,15 +2,18 @@
 Streaming GPT visualization server with SSE
 """
 import os
+import sys
 import json
-import pickle
+import time
 import torch
 from contextlib import nullcontext
 from flask import Flask, Response, request, render_template_string
+from flask_cors import CORS
 from model import GPTConfig, GPT
 import tiktoken
 
 app = Flask(__name__)
+CORS(app)
 
 model = None
 encode = None
@@ -23,20 +26,26 @@ def init_model():
     
     init_from = 'gpt2'
     seed = 1337
+    
     if torch.cuda.is_available():
         device = 'cuda'
         dtype = 'bfloat16' if torch.cuda.is_bf16_supported() else 'float16'
     elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-        device = 'mps'
+        print("MPS available, but falling back to CPU for stability...")
+        device = 'cpu'
         dtype = 'float32'
     else:
         device = 'cpu'
         dtype = 'float32'
     
+    print(f"Using device: {device}")
+    
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    
     device_type = 'cuda' if 'cuda' in device else 'cpu'
     ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
     ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
@@ -51,11 +60,9 @@ def init_model():
     encode = lambda s: enc.encode(s, allowed_special={"<|endoftext|>"})
     decode = lambda l: enc.decode(l)
     
-    print(f"Model loaded on {device}")
+    print(f"Model loaded successfully!")
 
-@app.route('/')
-def index():
-    html = """
+HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -63,11 +70,7 @@ def index():
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>GPT Token Generation Visualizer</title>
     <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
         
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -77,10 +80,7 @@ def index():
             padding: 20px;
         }
         
-        .container {
-            max-width: 1600px;
-            margin: 0 auto;
-        }
+        .container { max-width: 1600px; margin: 0 auto; }
         
         h1 {
             text-align: center;
@@ -105,10 +105,7 @@ def index():
             align-items: flex-end;
         }
         
-        .control-item {
-            flex: 1;
-            min-width: 200px;
-        }
+        .control-item { flex: 1; min-width: 200px; }
         
         .control-item label {
             display: block;
@@ -126,7 +123,6 @@ def index():
             border-radius: 8px;
             color: #fff;
             font-size: 14px;
-            transition: border-color 0.3s;
         }
         
         .control-item input[type="text"]:focus,
@@ -204,9 +200,7 @@ def index():
         }
         
         @media (max-width: 1000px) {
-            .main-content {
-                grid-template-columns: 1fr;
-            }
+            .main-content { grid-template-columns: 1fr; }
         }
         
         .text-panel {
@@ -287,9 +281,7 @@ def index():
             transition: background 0.2s;
         }
         
-        .candidate:hover {
-            background: rgba(255, 255, 255, 0.08);
-        }
+        .candidate:hover { background: rgba(255, 255, 255, 0.08); }
         
         .candidate.selected {
             background: rgba(100, 255, 218, 0.15);
@@ -311,15 +303,8 @@ def index():
             color: #fff;
         }
         
-        .candidate-token::before {
-            content: '\"';
-            color: #888;
-        }
-        
-        .candidate-token::after {
-            content: '\"';
-            color: #888;
-        }
+        .candidate-token::before { content: '"'; color: #888; }
+        .candidate-token::after { content: '"'; color: #888; }
         
         .prob-bar-container {
             width: 120px;
@@ -356,14 +341,18 @@ def index():
             border-top: 1px solid rgba(255, 255, 255, 0.1);
         }
         
-        .status {
-            color: #90caf9;
-            font-size: 14px;
-        }
+        .status { color: #90caf9; font-size: 14px; }
+        .step-info { color: #888; font-size: 13px; }
         
-        .step-info {
-            color: #888;
-            font-size: 13px;
+        .error-box {
+            background: rgba(255, 107, 107, 0.1);
+            border: 1px solid rgba(255, 107, 107, 0.5);
+            border-radius: 8px;
+            padding: 12px;
+            margin-top: 12px;
+            color: #ff6b6b;
+            font-size: 14px;
+            display: none;
         }
         
         .loading {
@@ -382,9 +371,7 @@ def index():
             margin: 0 auto 16px;
         }
         
-        @keyframes spin {
-            to { transform: rotate(360deg); }
-        }
+        @keyframes spin { to { transform: rotate(360deg); } }
     </style>
 </head>
 <body>
@@ -395,11 +382,11 @@ def index():
             <div class="control-group">
                 <div class="control-item" style="flex: 2; min-width: 300px;">
                     <label>Prompt (开始文本)</label>
-                    <input type="text" id="prompt" value="In a shocking finding, scientists discovered a herd of unicorns living in a remote, previously unexplored valley, in the Andes Mountains. Even more surprising to the researchers was the fact that the unicorns spoke perfect English." placeholder="输入开始文本...">
+                    <input type="text" id="prompt" value="In a shocking finding, scientists discovered" placeholder="输入开始文本...">
                 </div>
                 <div class="control-item">
                     <label>Max Tokens</label>
-                    <input type="number" id="maxTokens" value="100" min="1" max="500">
+                    <input type="number" id="maxTokens" value="50" min="1" max="500">
                 </div>
                 <div class="control-item">
                     <label>Temperature: <span class="slider-value" id="tempValue">0.8</span></label>
@@ -420,15 +407,15 @@ def index():
                     <button class="btn btn-stop" id="stopBtn" style="display: none;">Stop</button>
                 </div>
             </div>
+            <div class="error-box" id="errorBox"></div>
         </div>
         
         <div class="main-content">
             <div class="text-panel">
                 <h2>Generated Text</h2>
                 <div class="generated-text" id="generatedText">
-                    <div class="loading" id="loading" style="display: none;">
-                        <div class="spinner"></div>
-                        <p>Generating...</p>
+                    <div style="color: #666; text-align: center; padding: 40px;">
+                        点击 Generate 开始生成
                     </div>
                 </div>
                 <div class="status-bar">
@@ -449,9 +436,8 @@ def index():
     </div>
     
     <script>
-        let eventSource = null;
         let isGenerating = false;
-        let allTokens = [];
+        let abortController = null;
         
         const tempSlider = document.getElementById('temperature');
         const tempDisplay = document.getElementById('tempDisplay');
@@ -465,7 +451,7 @@ def index():
         const candidateList = document.getElementById('candidateList');
         const statusEl = document.getElementById('status');
         const stepInfo = document.getElementById('stepInfo');
-        const loading = document.getElementById('loading');
+        const errorBox = document.getElementById('errorBox');
         
         tempSlider.addEventListener('input', (e) => {
             tempDisplay.textContent = e.target.value;
@@ -480,8 +466,19 @@ def index():
         generateBtn.addEventListener('click', startGeneration);
         stopBtn.addEventListener('click', stopGeneration);
         
-        function startGeneration() {
+        function showError(message) {
+            errorBox.textContent = message;
+            errorBox.style.display = 'block';
+        }
+        
+        function hideError() {
+            errorBox.style.display = 'none';
+        }
+        
+        async function startGeneration() {
             if (isGenerating) return;
+            
+            hideError();
             
             const prompt = document.getElementById('prompt').value;
             const maxTokens = parseInt(document.getElementById('maxTokens').value);
@@ -494,43 +491,76 @@ def index():
             }
             
             isGenerating = true;
-            allTokens = [];
             generateBtn.disabled = true;
             stopBtn.style.display = 'inline-block';
             statusEl.textContent = 'Generating...';
             statusEl.style.color = '#64ffda';
-            generatedText.innerHTML = '';
-            loading.style.display = 'block';
+            generatedText.innerHTML = '<div style="color: #666;">准备中...</div>';
             candidateList.innerHTML = '<div style="color: #666; text-align: center; padding: 40px;">等待第一步...</div>';
             
             const url = `/generate?prompt=${encodeURIComponent(prompt)}&max_tokens=${maxTokens}&temperature=${temperature}&top_k=${top_k}`;
             
-            eventSource = new EventSource(url);
-            
-            eventSource.onmessage = function(event) {
-                loading.style.display = 'none';
-                const data = JSON.parse(event.data);
+            try {
+                abortController = new AbortController();
+                const response = await fetch(url, {
+                    signal: abortController.signal
+                });
                 
-                if (data.done) {
-                    finishGeneration();
-                    return;
+                if (!response.ok) {
+                    throw new Error(`Server error: ${response.status}`);
                 }
                 
-                updateUI(data);
-            };
-            
-            eventSource.onerror = function(error) {
-                console.error('SSE error:', error);
-                if (isGenerating) {
-                    finishGeneration();
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+                generatedText.innerHTML = '';
+                
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\\n');
+                    buffer = lines.pop();
+                    
+                    for (const line of lines) {
+                        if (line.startsWith('data: ')) {
+                            try {
+                                const data = JSON.parse(line.slice(6));
+                                if (data.error) {
+                                    showError('Error: ' + data.error);
+                                    finishGeneration();
+                                    return;
+                                }
+                                if (data.done) {
+                                    finishGeneration();
+                                    return;
+                                }
+                                updateUI(data);
+                            } catch (e) {
+                                console.error('Parse error:', e, line);
+                            }
+                        }
+                    }
                 }
-            };
+                
+                finishGeneration();
+                
+            } catch (error) {
+                if (error.name === 'AbortError') {
+                    console.log('Fetch aborted');
+                } else {
+                    console.error('Generation error:', error);
+                    showError('错误: ' + error.message);
+                }
+                finishGeneration();
+            }
         }
         
         function stopGeneration() {
-            if (eventSource) {
-                eventSource.close();
-                eventSource = null;
+            if (abortController) {
+                abortController.abort();
+                abortController = null;
             }
             finishGeneration();
         }
@@ -556,16 +586,18 @@ def index():
         }
         
         function updateCandidates(data) {
-            const maxProb = Math.max(...data.top_k_probs);
+            const probs = data.top_k_probs;
+            if (!probs || probs.length === 0) return;
+            
+            const maxProb = Math.max(...probs);
             const selectedTokenId = data.token_id;
             
             let html = '';
             data.top_k_tokens.forEach((tokenId, index) => {
                 const token = data.token_texts ? data.token_texts[index] : `[${tokenId}]`;
-                const prob = data.top_k_probs[index];
-                const logit = data.top_k_logits[index];
+                const prob = probs[index];
                 const isSelected = tokenId === selectedTokenId;
-                const barWidth = (prob / maxProb) * 100;
+                const barWidth = maxProb > 0 ? (prob / maxProb) * 100 : 0;
                 const probPercent = (prob * 100).toFixed(2);
                 
                 html += `
@@ -595,16 +627,8 @@ def index():
             const tokenSpan = document.createElement('span');
             tokenSpan.className = 'token current';
             tokenSpan.textContent = tokenText;
-            tokenSpan.dataset.step = data.step;
-            tokenSpan.dataset.tokenId = data.token_id;
             
             generatedText.appendChild(tokenSpan);
-            allTokens.push({
-                step: data.step,
-                tokenId: data.token_id,
-                text: tokenText
-            });
-            
             generatedText.scrollTop = generatedText.scrollHeight;
         }
         
@@ -617,53 +641,104 @@ def index():
 </body>
 </html>
 """
-    return render_template_string(html)
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+@app.after_request
+def after_request(response):
+    response.headers.add('Access-Control-Allow-Origin', '*')
+    response.headers.add('Access-Control-Allow-Headers', 'Content-Type,Authorization')
+    response.headers.add('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS')
+    return response
 
 @app.route('/generate')
 def generate():
-    prompt = request.args.get('prompt', '')
-    max_tokens = int(request.args.get('max_tokens', 100))
-    temperature = float(request.args.get('temperature', 0.8))
-    top_k = int(request.args.get('top_k', 10))
-    
-    def generate_stream():
-        start_ids = encode(prompt)
-        x = torch.tensor(start_ids, dtype=torch.long, device=device)[None, ...]
+    try:
+        prompt = request.args.get('prompt', '')
+        max_tokens = int(request.args.get('max_tokens', 50))
+        temperature = float(request.args.get('temperature', 0.8))
+        top_k = int(request.args.get('top_k', 10))
         
-        with torch.no_grad():
-            with ctx:
-                for step_data in model.generate_stream(x, max_tokens, temperature=temperature, top_k=top_k):
-                    if step_data.get('done', False):
-                        final_text = decode(step_data['sequence'])
-                        yield f"data: {json.dumps({'done': True, 'full_text': final_text})}\n\n"
-                        break
-                    
-                    token_id = step_data['token_id']
-                    top_k_token_ids = step_data['top_k_tokens']
-                    top_k_probs = step_data['top_k_probs']
-                    top_k_logits = step_data['top_k_logits']
-                    sequence = step_data['sequence']
-                    
-                    top_k_token_texts = [decode([tid]) for tid in top_k_token_ids]
-                    generated_text = decode([token_id])
-                    
-                    response = {
-                        'step': step_data['step'],
-                        'token_id': token_id,
-                        'generated_text': generated_text,
-                        'top_k_tokens': top_k_token_ids,
-                        'top_k_token_texts': top_k_token_texts,
-                        'top_k_probs': top_k_probs,
-                        'top_k_logits': top_k_logits,
-                        'sequence': sequence,
-                    }
-                    
-                    yield f"data: {json.dumps(response)}\n\n"
-    
-    return Response(generate_stream(), mimetype='text/event-stream')
+        print(f"\n=== Generation Request ===")
+        print(f"Prompt: {prompt[:50]}...")
+        print(f"max_tokens: {max_tokens}, temperature: {temperature}, top_k: {top_k}")
+        print(f"Device: {device}")
+        
+        def generate_stream():
+            try:
+                start_ids = encode(prompt)
+                print(f"Encoded prompt to {len(start_ids)} tokens")
+                
+                x = torch.tensor(start_ids, dtype=torch.long, device=device)[None, ...]
+                
+                with torch.no_grad():
+                    with ctx:
+                        step_count = 0
+                        for step_data in model.generate_stream(x, max_tokens, temperature=temperature, top_k=top_k):
+                            if step_data.get('done', False):
+                                print(f"Generation complete. Total steps: {step_count}")
+                                yield f"data: {json.dumps({'done': True})}\n\n"
+                                break
+                            
+                            step_count += 1
+                            
+                            token_id = step_data['token_id']
+                            top_k_token_ids = step_data['top_k_tokens']
+                            top_k_probs = step_data['top_k_probs']
+                            top_k_logits = step_data['top_k_logits']
+                            
+                            top_k_token_texts = [decode([tid]) for tid in top_k_token_ids]
+                            generated_text = decode([token_id])
+                            
+                            response = {
+                                'step': step_data['step'],
+                                'token_id': token_id,
+                                'generated_text': generated_text,
+                                'top_k_tokens': top_k_token_ids,
+                                'token_texts': top_k_token_texts,
+                                'top_k_probs': top_k_probs,
+                                'top_k_logits': top_k_logits,
+                            }
+                            
+                            json_str = json.dumps(response, ensure_ascii=False)
+                            yield f"data: {json_str}\n\n"
+                            
+                            sys.stdout.flush()
+                            
+            except Exception as e:
+                print(f"Error in generate_stream: {e}")
+                import traceback
+                traceback.print_exc()
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        
+        return Response(
+            generate_stream(),
+            mimetype='text/event-stream',
+            headers={
+                'Cache-Control': 'no-cache',
+                'X-Accel-Buffering': 'no',
+                'Connection': 'keep-alive',
+            }
+        )
+        
+    except Exception as e:
+        print(f"Error in /generate: {e}")
+        import traceback
+        traceback.print_exc()
+        return Response(
+            f"data: {json.dumps({'error': str(e)})}\n\n",
+            mimetype='text/event-stream'
+        )
 
 if __name__ == '__main__':
-    print("Initializing model...")
+    print("=" * 50)
+    print("GPT Token Visualization Server")
+    print("=" * 50)
+    print("\nInitializing model...")
     init_model()
-    print("\nStarting server at http://localhost:5001")
-    app.run(host='0.0.0.0', port=5001, debug=False, threaded=True)
+    print("\n" + "=" * 50)
+    print("Server starting at http://localhost:8080")
+    print("=" * 50)
+    app.run(host='0.0.0.0', port=8080, debug=False, threaded=True)
