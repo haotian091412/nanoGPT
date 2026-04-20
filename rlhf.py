@@ -216,26 +216,34 @@ class PPOTrainer:
             advantages = torch.zeros_like(rewards)
             returns = torch.zeros_like(rewards)
             
-            last_advantage = 0
-            last_value = values[:, -1]
+            last_advantages = torch.zeros(batch_size, device=rewards.device)
+            last_values = values[:, -1]
             
             for t in reversed(range(seq_length)):
+                mask_t = attention_masks[:, t]
+                
                 if t == seq_length - 1:
-                    next_value = last_value
+                    next_values = last_values
                 else:
-                    next_value = values[:, t + 1]
+                    next_values = values[:, t + 1]
                 
-                delta = rewards[:, t] + self.config.gamma * next_value - values[:, t]
-                advantages[:, t] = delta + self.config.gamma * self.config.lam * last_advantage
+                deltas = rewards[:, t] + self.config.gamma * next_values * (1 - mask_t.to(torch.float32)) - values[:, t]
+                current_advantages = deltas + self.config.gamma * self.config.lam * last_advantages
                 
-                returns[:, t] = values[:, t] + advantages[:, t]
-                last_advantage = advantages[:, t]
-                last_value = values[:, t]
+                advantages[:, t] = current_advantages * mask_t
+                returns[:, t] = (values[:, t] + advantages[:, t]) * mask_t
+                
+                last_advantages = torch.where(mask_t.bool(), advantages[:, t], last_advantages)
+                last_values = torch.where(mask_t.bool(), values[:, t], last_values)
         else:
-            advantages = rewards
-            returns = rewards
+            advantages = rewards * attention_masks
+            returns = rewards * attention_masks
         
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        valid_mask = attention_masks.to(torch.bool)
+        if valid_mask.any():
+            mean_adv = advantages[valid_mask].mean()
+            std_adv = advantages[valid_mask].std()
+            advantages = torch.where(valid_mask, (advantages - mean_adv) / (std_adv + 1e-8), advantages)
         
         return advantages, returns
     
