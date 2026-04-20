@@ -330,56 +330,62 @@ class GPT(nn.Module):
         return idx
 
     @torch.no_grad()
-    def generate_with_details(self, idx, max_new_tokens, temperature=1.0, top_k=10, return_top_k=10):
+    def generate_with_monitoring(
+        self, 
+        idx, 
+        max_new_tokens, 
+        temperature=1.0, 
+        top_k=None,
+        monitor=None,
+        decode_func=None,
+        step_callback=None,
+    ):
         """
-        Generate text and return detailed information about each step.
+        Generate text with real-time monitoring.
         
         Args:
-            idx: initial sequence indices
-            max_new_tokens: maximum number of new tokens to generate
-            temperature: temperature for sampling
-            top_k: top_k for logits cropping during sampling
-            return_top_k: number of top tokens to return in details for each step
-            
+            idx: Conditioning sequence of indices
+            max_new_tokens: Maximum number of tokens to generate
+            temperature: Sampling temperature
+            top_k: Top-k sampling parameter
+            monitor: GenerationMonitor instance for tracking
+            decode_func: Function to decode tokens to text
+            step_callback: Optional callback function for each step
+        
         Returns:
-            idx: final generated indices
-            details: list of dictionaries containing step-by-step information
+            Tuple of (generated_indices, monitor_history)
         """
-        details = []
-        initial_length = idx.size(1)
+        prompt_length = idx.size(1)
         
         for step in range(max_new_tokens):
-            # if the sequence context is growing too long we must crop it at block_size
             idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
-            # forward the model to get the logits for the index in the sequence
             logits, _ = self(idx_cond)
-            # pluck the logits at the final step and scale by desired temperature
             logits = logits[:, -1, :] / temperature
-            # optionally crop the logits to only the top k options
+            
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float('Inf')
-            # apply softmax to convert logits to (normalized) probabilities
+            
             probs = F.softmax(logits, dim=-1)
-            
-            # Get top-k tokens and their probabilities for visualization
-            top_probs, top_indices = torch.topk(probs, min(return_top_k, probs.size(-1)), dim=-1)
-            
-            # sample from the distribution
             idx_next = torch.multinomial(probs, num_samples=1)
-            
-            # Record details for this step
-            step_info = {
-                'step': step,
-                'current_length': idx.size(1),
-                'top_k_tokens': top_indices[0].tolist(),
-                'top_k_probabilities': top_probs[0].tolist(),
-                'selected_token': idx_next[0, 0].item(),
-                'selected_probability': probs[0, idx_next[0, 0].item()].item()
-            }
-            details.append(step_info)
-            
-            # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
-
-        return idx, details
+            
+            if monitor is not None:
+                new_token = idx_next[0, 0].item()
+                probs_np = probs[0].cpu().numpy()
+                
+                current_text = ""
+                if decode_func is not None:
+                    current_text = decode_func(idx[0].tolist())
+                
+                step_info = monitor.step_monitor(
+                    new_token=new_token,
+                    probs=probs_np,
+                    current_text=current_text,
+                )
+                
+                if step_callback is not None:
+                    step_callback(step_info)
+        
+        history = monitor.history if monitor is not None else []
+        return idx, history
