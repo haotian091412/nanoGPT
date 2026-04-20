@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Simple Stream Test</title>
+    <style>
+        body { font-family: monospace; padding: 20px; background: #1a1a2e; color: #fff; }
+        #log { background: #000; padding: 20px; border-radius: 8px; margin-top: 20px; }
+        .log-line { padding: 4px 0; border-bottom: 1px solid #333; }
+        .log-status { color: #64ffda; }
+        .log-token { color: #ffd700; }
+        .log-done { color: #00ff00; }
+        .log-error { color: #ff6b6b; }
+        button { padding: 10px 20px; background: #64ffda; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }
+        button:disabled { background: #444; cursor: not-allowed; }
+        input { padding: 8px; background: #333; border: 1px solid #555; border-radius: 4px; color: #fff; margin-right: 10px; }
+        .controls { margin-bottom: 20px; }
+    </style>
+</head>
+<body>
+    <h1>Simple Stream Test</h1>
+    
+    <div class="controls">
+        <input type="text" id="prompt" value="Hello" placeholder="Prompt">
+        <button id="startBtn" onclick="startTest()">Start Test</button>
+    </div>
+    
+    <div id="log">
+        <div class="log-line log-status">Click "Start Test" to begin...</div>
+    </div>
+
+    <script>
+        let logDiv = document.getElementById('log');
+        let startBtn = document.getElementById('startBtn');
+        
+        function addLog(text, className) {
+            let line = document.createElement('div');
+            line.className = 'log-line ' + (className || '');
+            line.textContent = '[' + new Date().toLocaleTimeString() + '] ' + text;
+            logDiv.appendChild(line);
+            logDiv.scrollTop = logDiv.scrollHeight;
+        }
+        
+        async function startTest() {
+            let prompt = document.getElementById('prompt').value;
+            
+            startBtn.disabled = true;
+            logDiv.innerHTML = '';
+            addLog('Starting test with prompt: "' + prompt + '"', 'log-status');
+            
+            try {
+                let url = '/generate?prompt=' + encodeURIComponent(prompt) + '&max_tokens=5&temperature=0.8&top_k=5';
+                addLog('Fetching: ' + url, 'log-status');
+                
+                let response = await fetch(url);
+                addLog('Response status: ' + response.status, 'log-status');
+                
+                if (!response.ok) {
+                    addLog('ERROR: Response not OK!', 'log-error');
+                    startBtn.disabled = false;
+                    return;
+                }
+                
+                let reader = response.body.getReader();
+                let decoder = new TextDecoder();
+                let buffer = '';
+                
+                addLog('Reading stream...', 'log-status');
+                
+                while (true) {
+                    let result = await reader.read();
+                    
+                    if (result.done) {
+                        addLog('Stream done (reader.read() returned done=true)', 'log-status');
+                        break;
+                    }
+                    
+                    let chunk = decoder.decode(result.value, { stream: true });
+                    addLog('Received chunk: ' + chunk.length + ' chars', 'log-status');
+                    addLog('Chunk content: ' + JSON.stringify(chunk), 'log-status');
+                    
+                    buffer += chunk;
+                    let lines = buffer.split('\n');
+                    buffer = lines.pop();
+                    
+                    for (let i = 0; i < lines.length; i++) {
+                        let line = lines[i];
+                        addLog('Processing line: ' + line.substring(0, 80), 'log-status');
+                        
+                        if (line.startsWith('data: ')) {
+                            try {
+                                let data = JSON.parse(line.substring(6));
+                                
+                                if (data.status === 'connected') {
+                                    addLog('✓ Connected! Waiting for tokens...', 'log-status');
+                                }
+                                else if (data.error) {
+                                    addLog('ERROR: ' + data.error, 'log-error');
+                                }
+                                else if (data.done) {
+                                    addLog('✓ Generation complete!', 'log-done');
+                                }
+                                else if (typeof data.step !== 'undefined') {
+                                    addLog('Step ' + (data.step + 1) + ': token="' + data.generated_text + '", id=' + data.token_id, 'log-token');
+                                }
+                            } catch (e) {
+                                addLog('Parse error: ' + e.message, 'log-error');
+                            }
+                        }
+                    }
+                }
+                
+                addLog('Test complete!', 'log-done');
+                
+            } catch (error) {
+                addLog('EXCEPTION: ' + error.name + ': ' + error.message, 'log-error');
+                console.error(error);
+            }
+            
+            startBtn.disabled = false;
+        }
+    </script>
+</body>
+</html>

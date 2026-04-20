@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GPT Token Generation Visualizer</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            min-height: 100vh;
+            color: #e0e0e0;
+            padding: 20px;
+        }
+        
+        .container { max-width: 1600px; margin: 0 auto; }
+        
+        h1 {
+            text-align: center;
+            margin-bottom: 30px;
+            color: #64ffda;
+            font-size: 2em;
+        }
+        
+        .controls {
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 16px;
+            padding: 24px;
+            margin-bottom: 24px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        .control-group {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            align-items: flex-end;
+        }
+        
+        .control-item { flex: 1; min-width: 200px; }
+        
+        .control-item label {
+            display: block;
+            margin-bottom: 8px;
+            color: #90caf9;
+            font-weight: 500;
+        }
+        
+        .control-item input[type="text"],
+        .control-item input[type="number"] {
+            width: 100%;
+            padding: 12px 16px;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 8px;
+            color: #fff;
+            font-size: 14px;
+        }
+        
+        .control-item input[type="text"]:focus,
+        .control-item input[type="number"]:focus {
+            outline: none;
+            border-color: #64ffda;
+        }
+        
+        .slider-container {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        
+        .slider-container input[type="range"] {
+            flex: 1;
+            -webkit-appearance: none;
+            height: 6px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 3px;
+            outline: none;
+        }
+        
+        .slider-container input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 18px;
+            height: 18px;
+            background: #64ffda;
+            border-radius: 50%;
+            cursor: pointer;
+        }
+        
+        .slider-value {
+            min-width: 50px;
+            text-align: center;
+            background: rgba(100, 255, 218, 0.1);
+            padding: 4px 8px;
+            border-radius: 4px;
+            color: #64ffda;
+            font-weight: 600;
+        }
+        
+        .btn {
+            padding: 12px 32px;
+            background: linear-gradient(135deg, #64ffda 0%, #00b8d4 100%);
+            border: none;
+            border-radius: 8px;
+            color: #1a1a2e;
+            font-weight: 600;
+            font-size: 15px;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+        
+        .btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 25px rgba(100, 255, 218, 0.3);
+        }
+        
+        .btn:disabled {
+            background: #444;
+            cursor: not-allowed;
+            transform: none;
+            box-shadow: none;
+        }
+        
+        .btn-stop {
+            background: linear-gradient(135deg, #ff6b6b 0%, #ee5a5a 100%);
+        }
+        
+        .main-content {
+            display: grid;
+            grid-template-columns: 1fr 350px;
+            gap: 24px;
+        }
+        
+        @media (max-width: 1000px) {
+            .main-content { grid-template-columns: 1fr; }
+        }
+        
+        .text-panel {
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 16px;
+            padding: 24px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        .text-panel h2 {
+            margin-bottom: 16px;
+            color: #90caf9;
+            font-size: 1.2em;
+        }
+        
+        .generated-text {
+            min-height: 300px;
+            max-height: 500px;
+            overflow-y: auto;
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 16px;
+            line-height: 1.8;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        
+        .token {
+            display: inline-block;
+            transition: background-color 0.3s;
+            padding: 2px 0;
+            margin: -2px 0;
+        }
+        
+        .token.current {
+            background: linear-gradient(120deg, rgba(100, 255, 218, 0.3), rgba(0, 184, 212, 0.3));
+            border-radius: 4px;
+            animation: pulse 0.5s ease-in-out;
+        }
+        
+        .token.highlighted {
+            background: linear-gradient(120deg, rgba(255, 107, 107, 0.2), rgba(255, 159, 67, 0.2));
+            border-radius: 4px;
+        }
+        
+        @keyframes pulse {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(1.02); }
+        }
+        
+        .topk-panel {
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 16px;
+            padding: 24px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        .topk-panel h2 {
+            margin-bottom: 16px;
+            color: #90caf9;
+            font-size: 1.2em;
+        }
+        
+        .candidate-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        
+        .candidate {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 10px 12px;
+            background: rgba(255, 255, 255, 0.03);
+            border-radius: 8px;
+            transition: background 0.2s;
+        }
+        
+        .candidate:hover { background: rgba(255, 255, 255, 0.08); }
+        
+        .candidate.selected {
+            background: rgba(100, 255, 218, 0.15);
+            border: 1px solid rgba(100, 255, 218, 0.5);
+        }
+        
+        .candidate-rank {
+            width: 24px;
+            text-align: center;
+            font-weight: 600;
+            color: #888;
+            font-size: 12px;
+        }
+        
+        .candidate-token {
+            flex: 1;
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 15px;
+            color: #fff;
+        }
+        
+        .candidate-token::before { content: '"'; color: #888; }
+        .candidate-token::after { content: '"'; color: #888; }
+        
+        .prob-bar-container {
+            width: 120px;
+            height: 8px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 4px;
+            overflow: hidden;
+        }
+        
+        .prob-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #64ffda, #00b8d4);
+            border-radius: 4px;
+            transition: width 0.3s ease;
+        }
+        
+        .candidate.selected .prob-bar {
+            background: linear-gradient(90deg, #ff6b6b, #ff9f43);
+        }
+        
+        .prob-value {
+            min-width: 55px;
+            text-align: right;
+            font-size: 13px;
+            color: #b0b0b0;
+        }
+        
+        .status-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-top: 16px;
+            padding-top: 16px;
+            border-top: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        .status { color: #90caf9; font-size: 14px; }
+        .step-info { color: #888; font-size: 13px; }
+        
+        .error-box {
+            background: rgba(255, 107, 107, 0.1);
+            border: 1px solid rgba(255, 107, 107, 0.5);
+            border-radius: 8px;
+            padding: 12px;
+            margin-top: 12px;
+            color: #ff6b6b;
+            font-size: 14px;
+            display: none;
+        }
+        
+        .log-box {
+            background: rgba(0, 0, 0, 0.3);
+            border: 1px solid rgba(100, 255, 218, 0.3);
+            border-radius: 8px;
+            padding: 12px;
+            margin-top: 12px;
+            color: #64ffda;
+            font-size: 11px;
+            font-family: monospace;
+            max-height: 200px;
+            overflow-y: auto;
+            display: none;
+            line-height: 1.5;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>GPT Token Generation Visualizer</h1>
+        
+        <div class="controls">
+            <div class="control-group">
+                <div class="control-item" style="flex: 2; min-width: 300px;">
+                    <label>Prompt</label>
+                    <input type="text" id="prompt" value="Hello" placeholder="Enter prompt...">
+                </div>
+                <div class="control-item">
+                    <label>Max Tokens</label>
+                    <input type="number" id="maxTokens" value="15" min="1" max="200">
+                </div>
+                <div class="control-item">
+                    <label>Temperature: <span class="slider-value" id="tempValue">0.8</span></label>
+                    <div class="slider-container">
+                        <input type="range" id="temperature" min="0" max="2" step="0.1" value="0.8">
+                        <span class="slider-value" id="tempDisplay">0.8</span>
+                    </div>
+                </div>
+                <div class="control-item">
+                    <label>Top-K: <span class="slider-value" id="topkValue">5</span></label>
+                    <div class="slider-container">
+                        <input type="range" id="topk" min="1" max="20" step="1" value="5">
+                        <span class="slider-value" id="topkDisplay">5</span>
+                    </div>
+                </div>
+                <div class="control-item">
+                    <button class="btn" id="generateBtn">Generate</button>
+                    <button class="btn btn-stop" id="stopBtn" style="display: none;">Stop</button>
+                </div>
+            </div>
+            <div class="error-box" id="errorBox"></div>
+            <div class="log-box" id="logBox"></div>
+        </div>
+        
+        <div class="main-content">
+            <div class="text-panel">
+                <h2>Generated Text</h2>
+                <div class="generated-text" id="generatedText">
+                    <div style="color: #666; text-align: center; padding: 40px;">
+                        Click Generate to start
+                    </div>
+                </div>
+                <div class="status-bar">
+                    <span class="status" id="status">Ready</span>
+                    <span class="step-info" id="stepInfo"></span>
+                </div>
+            </div>
+            
+            <div class="topk-panel">
+                <h2>Top-K Candidates</h2>
+                <div class="candidate-list" id="candidateList">
+                    <div style="color: #666; text-align: center; padding: 40px;">
+                        Candidates will appear here
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        let isGenerating = false;
+        let abortController = null;
+        
+        const tempSlider = document.getElementById('temperature');
+        const tempDisplay = document.getElementById('tempDisplay');
+        const tempValue = document.getElementById('tempValue');
+        const topkSlider = document.getElementById('topk');
+        const topkDisplay = document.getElementById('topkDisplay');
+        const topkValue = document.getElementById('topkValue');
+        const generateBtn = document.getElementById('generateBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const generatedText = document.getElementById('generatedText');
+        const candidateList = document.getElementById('candidateList');
+        const statusEl = document.getElementById('status');
+        const stepInfo = document.getElementById('stepInfo');
+        const errorBox = document.getElementById('errorBox');
+        const logBox = document.getElementById('logBox');
+        
+        tempSlider.addEventListener('input', function(e) {
+            tempDisplay.textContent = e.target.value;
+            tempValue.textContent = e.target.value;
+        });
+        
+        topkSlider.addEventListener('input', function(e) {
+            topkDisplay.textContent = e.target.value;
+            topkValue.textContent = e.target.value;
+        });
+        
+        generateBtn.addEventListener('click', startGeneration);
+        stopBtn.addEventListener('click', stopGeneration);
+        
+        function log(msg) {
+            console.log('[LOG]', msg);
+            logBox.style.display = 'block';
+            var time = new Date().toLocaleTimeString();
+            logBox.innerHTML += '<div>[' + time + '] ' + msg + '</div>';
+            logBox.scrollTop = logBox.scrollHeight;
+        }
+        
+        function showError(message) {
+            errorBox.textContent = message;
+            errorBox.style.display = 'block';
+            console.error('[ERROR]', message);
+            log('ERROR: ' + message);
+        }
+        
+        function hideError() {
+            errorBox.style.display = 'none';
+        }
+        
+        async function startGeneration() {
+            if (isGenerating) return;
+            
+            hideError();
+            logBox.innerHTML = '';
+            log('startGeneration called');
+            
+            var prompt = document.getElementById('prompt').value;
+            var maxTokens = parseInt(document.getElementById('maxTokens').value);
+            var temperature = parseFloat(tempSlider.value);
+            var top_k = parseInt(topkSlider.value);
+            
+            if (!prompt.trim()) {
+                alert('Please enter a prompt');
+                return;
+            }
+            
+            isGenerating = true;
+            generateBtn.disabled = true;
+            stopBtn.style.display = 'inline-block';
+            statusEl.textContent = 'Generating...';
+            statusEl.style.color = '#64ffda';
+            generatedText.innerHTML = '<div style="color: #666;">Preparing...</div>';
+            candidateList.innerHTML = '<div style="color: #666; text-align: center; padding: 40px;">Waiting for first token...</div>';
+            
+            var url = '/generate?prompt=' + encodeURIComponent(prompt) + 
+                      '&max_tokens=' + maxTokens + 
+                      '&temperature=' + temperature + 
+                      '&top_k=' + top_k;
+            
+            log('URL: ' + url);
+            
+            try {
+                abortController = new AbortController();
+                log('Fetching...');
+                
+                var response = await fetch(url, {
+                    signal: abortController.signal
+                });
+                
+                log('Response status: ' + response.status);
+                log('Response OK: ' + response.ok);
+                
+                if (!response.ok) {
+                    var errorText = await response.text();
+                    log('Error response: ' + errorText.substring(0, 200));
+                    throw new Error('Server error: ' + response.status);
+                }
+                
+                var reader = response.body.getReader();
+                var decoder = new TextDecoder();
+                var buffer = '';
+                generatedText.innerHTML = '';
+                
+                log('Starting to read stream...');
+                
+                while (true) {
+                    var result = await reader.read();
+                    var done = result.done;
+                    var value = result.value;
+                    
+                    if (done) {
+                        log('Stream done (reader.read() returned done=true)');
+                        break;
+                    }
+                    
+                    var chunk = decoder.decode(value, { stream: true });
+                    log('Received chunk: ' + chunk.length + ' chars, start=' + JSON.stringify(chunk.substring(0, 50)));
+                    buffer += chunk;
+                    
+                    var lines = buffer.split('\n');
+                    buffer = lines.pop();
+                    
+                    for (var i = 0; i < lines.length; i++) {
+                        var line = lines[i];
+                        log('Processing line: ' + line.substring(0, 60));
+                        
+                        if (line.startsWith('data: ')) {
+                            try {
+                                var data = JSON.parse(line.substring(6));
+                                log('Parsed JSON: ' + JSON.stringify(data).substring(0, 80));
+                                
+                                if (data.status === 'connected') {
+                                    log('Connected to server, waiting for first token...');
+                                    statusEl.textContent = 'Connected (GPT working...)';
+                                    generatedText.innerHTML = '<div style="color: #666;">GPT is generating first token (may take a few seconds)...</div>';
+                                }
+                                else if (data.error) {
+                                    showError('Error: ' + data.error);
+                                    finishGeneration();
+                                    return;
+                                }
+                                else if (data.done) {
+                                    finishGeneration();
+                                    return;
+                                }
+                                else if (typeof data.step !== 'undefined') {
+                                    if (generatedText.innerHTML.indexOf('GPT is generating') >= 0) {
+                                        generatedText.innerHTML = '';
+                                    }
+                                    updateUI(data);
+                                }
+                            } catch (e) {
+                                log('Parse error: ' + e.message + ', line=' + line.substring(0, 50));
+                                console.error('Parse error:', e, line);
+                            }
+                        }
+                    }
+                }
+                
+                log('Exited read loop, calling finishGeneration');
+                finishGeneration();
+                
+            } catch (error) {
+                if (error.name === 'AbortError') {
+                    log('Fetch aborted by user');
+                    console.log('Fetch aborted');
+                } else {
+                    log('Exception: ' + error.message);
+                    console.error('Generation error:', error);
+                    showError('Error: ' + error.message);
+                }
+                finishGeneration();
+            }
+        }
+        
+        function stopGeneration() {
+            log('stopGeneration called');
+            if (abortController) {
+                abortController.abort();
+                abortController = null;
+            }
+            finishGeneration();
+        }
+        
+        function finishGeneration() {
+            log('finishGeneration called');
+            isGenerating = false;
+            generateBtn.disabled = false;
+            stopBtn.style.display = 'none';
+            statusEl.textContent = 'Done';
+            statusEl.style.color = '#64ffda';
+            
+            var currentToken = document.querySelector('.token.current');
+            if (currentToken) {
+                currentToken.classList.remove('current');
+            }
+        }
+        
+        function updateUI(data) {
+            stepInfo.textContent = 'Step: ' + (data.step + 1);
+            
+            updateCandidates(data);
+            addToken(data);
+        }
+        
+        function updateCandidates(data) {
+            var probs = data.top_k_probs;
+            if (!probs || probs.length === 0) return;
+            
+            var maxProb = Math.max.apply(null, probs);
+            var selectedTokenId = data.token_id;
+            
+            var html = '';
+            for (var i = 0; i < data.top_k_tokens.length; i++) {
+                var tokenId = data.top_k_tokens[i];
+                var token = data.token_texts ? data.token_texts[i] : '[' + tokenId + ']';
+                var prob = probs[i];
+                var isSelected = tokenId === selectedTokenId;
+                var barWidth = maxProb > 0 ? (prob / maxProb) * 100 : 0;
+                var probPercent = (prob * 100).toFixed(2);
+                
+                html += '<div class="candidate ' + (isSelected ? 'selected' : '') + '">';
+                html += '<span class="candidate-rank">' + (i + 1) + '</span>';
+                html += '<span class="candidate-token">' + escapeHtml(token) + '</span>';
+                html += '<div class="prob-bar-container">';
+                html += '<div class="prob-bar" style="width: ' + barWidth + '%"></div>';
+                html += '</div>';
+                html += '<span class="prob-value">' + probPercent + '%</span>';
+                html += '</div>';
+            }
+            
+            candidateList.innerHTML = html;
+        }
+        
+        function addToken(data) {
+            var prevCurrent = document.querySelector('.token.current');
+            if (prevCurrent) {
+                prevCurrent.classList.remove('current');
+                prevCurrent.classList.add('highlighted');
+            }
+            
+            var tokenText = data.generated_text || '[' + data.token_id + ']';
+            
+            var tokenSpan = document.createElement('span');
+            tokenSpan.className = 'token current';
+            tokenSpan.textContent = tokenText;
+            
+            generatedText.appendChild(tokenSpan);
+            generatedText.scrollTop = generatedText.scrollHeight;
+        }
+        
+        function escapeHtml(text) {
+            var div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+    </script>
+</body>
+</html>
