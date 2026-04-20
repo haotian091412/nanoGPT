@@ -103,7 +103,7 @@ def parse_args() -> TrainConfig:
     parser.add_argument('--log_interval', type=int, default=1)
     parser.add_argument('--eval_iters', type=int, default=200)
     parser.add_argument('--eval_only', action='store_true')
-    parser.add_argument('--always_save_checkpoint', action='store_true')
+    parser.add_argument('--no_always_save_checkpoint', action='store_false', dest='always_save_checkpoint')
     parser.add_argument('--init_from', type=str, default='scratch', choices=['scratch', 'resume', 'gpt2', 'gpt2-medium', 'gpt2-large', 'gpt2-xl'])
     
     parser.add_argument('--wandb_log', action='store_true')
