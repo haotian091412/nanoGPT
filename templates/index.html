@@ -124,10 +124,6 @@
             box-shadow: none;
         }
         
-        .btn-stop {
-            background: linear-gradient(135deg, #ff6b6b 0%, #ee5a5a 100%);
-        }
-        
         .main-content {
             display: grid;
             grid-template-columns: 1fr 350px;
@@ -290,8 +286,8 @@
             display: none;
         }
         
-        .log-box {
-            background: rgba(0, 0, 0, 0.3);
+        .debug-box {
+            background: rgba(0, 0, 0, 0.5);
             border: 1px solid rgba(100, 255, 218, 0.3);
             border-radius: 8px;
             padding: 12px;
@@ -318,7 +314,7 @@
                 </div>
                 <div class="control-item">
                     <label>Max Tokens</label>
-                    <input type="number" id="maxTokens" value="15" min="1" max="200">
+                    <input type="number" id="maxTokens" value="10" min="1" max="100">
                 </div>
                 <div class="control-item">
                     <label>Temperature: <span class="slider-value" id="tempValue">0.8</span></label>
@@ -336,11 +332,10 @@
                 </div>
                 <div class="control-item">
                     <button class="btn" id="generateBtn">Generate</button>
-                    <button class="btn btn-stop" id="stopBtn" style="display: none;">Stop</button>
                 </div>
             </div>
             <div class="error-box" id="errorBox"></div>
-            <div class="log-box" id="logBox"></div>
+            <div class="debug-box" id="debugBox"></div>
         </div>
         
         <div class="main-content">
@@ -369,9 +364,11 @@
     </div>
     
     <script>
+        // === STATE ===
         let isGenerating = false;
-        let abortController = null;
+        let xhr = null;
         
+        // === ELEMENTS ===
         const tempSlider = document.getElementById('temperature');
         const tempDisplay = document.getElementById('tempDisplay');
         const tempValue = document.getElementById('tempValue');
@@ -379,14 +376,14 @@
         const topkDisplay = document.getElementById('topkDisplay');
         const topkValue = document.getElementById('topkValue');
         const generateBtn = document.getElementById('generateBtn');
-        const stopBtn = document.getElementById('stopBtn');
         const generatedText = document.getElementById('generatedText');
         const candidateList = document.getElementById('candidateList');
         const statusEl = document.getElementById('status');
         const stepInfo = document.getElementById('stepInfo');
         const errorBox = document.getElementById('errorBox');
-        const logBox = document.getElementById('logBox');
+        const debugBox = document.getElementById('debugBox');
         
+        // === SLIDERS ===
         tempSlider.addEventListener('input', function(e) {
             tempDisplay.textContent = e.target.value;
             tempValue.textContent = e.target.value;
@@ -397,168 +394,32 @@
             topkValue.textContent = e.target.value;
         });
         
-        generateBtn.addEventListener('click', startGeneration);
-        stopBtn.addEventListener('click', stopGeneration);
-        
-        function log(msg) {
-            console.log('[LOG]', msg);
-            logBox.style.display = 'block';
+        // === DEBUG LOG ===
+        function debugLog(msg) {
+            console.log('[DEBUG]', msg);
+            debugBox.style.display = 'block';
             var time = new Date().toLocaleTimeString();
-            logBox.innerHTML += '<div>[' + time + '] ' + msg + '</div>';
-            logBox.scrollTop = logBox.scrollHeight;
+            debugBox.innerHTML += '<div>[' + time + '] ' + msg + '</div>';
+            debugBox.scrollTop = debugBox.scrollHeight;
         }
         
+        // === ERROR ===
         function showError(message) {
             errorBox.textContent = message;
             errorBox.style.display = 'block';
             console.error('[ERROR]', message);
-            log('ERROR: ' + message);
+            debugLog('ERROR: ' + message);
         }
         
         function hideError() {
             errorBox.style.display = 'none';
         }
         
-        async function startGeneration() {
-            if (isGenerating) return;
-            
-            hideError();
-            logBox.innerHTML = '';
-            log('startGeneration called');
-            
-            var prompt = document.getElementById('prompt').value;
-            var maxTokens = parseInt(document.getElementById('maxTokens').value);
-            var temperature = parseFloat(tempSlider.value);
-            var top_k = parseInt(topkSlider.value);
-            
-            if (!prompt.trim()) {
-                alert('Please enter a prompt');
-                return;
-            }
-            
-            isGenerating = true;
-            generateBtn.disabled = true;
-            stopBtn.style.display = 'inline-block';
-            statusEl.textContent = 'Generating...';
-            statusEl.style.color = '#64ffda';
-            generatedText.innerHTML = '<div style="color: #666;">Preparing...</div>';
-            candidateList.innerHTML = '<div style="color: #666; text-align: center; padding: 40px;">Waiting for first token...</div>';
-            
-            var url = '/generate?prompt=' + encodeURIComponent(prompt) + 
-                      '&max_tokens=' + maxTokens + 
-                      '&temperature=' + temperature + 
-                      '&top_k=' + top_k;
-            
-            log('URL: ' + url);
-            
-            try {
-                abortController = new AbortController();
-                log('Fetching...');
-                
-                var response = await fetch(url, {
-                    signal: abortController.signal
-                });
-                
-                log('Response status: ' + response.status);
-                log('Response OK: ' + response.ok);
-                
-                if (!response.ok) {
-                    var errorText = await response.text();
-                    log('Error response: ' + errorText.substring(0, 200));
-                    throw new Error('Server error: ' + response.status);
-                }
-                
-                var reader = response.body.getReader();
-                var decoder = new TextDecoder();
-                var buffer = '';
-                generatedText.innerHTML = '';
-                
-                log('Starting to read stream...');
-                
-                while (true) {
-                    var result = await reader.read();
-                    var done = result.done;
-                    var value = result.value;
-                    
-                    if (done) {
-                        log('Stream done (reader.read() returned done=true)');
-                        break;
-                    }
-                    
-                    var chunk = decoder.decode(value, { stream: true });
-                    log('Received chunk: ' + chunk.length + ' chars, start=' + JSON.stringify(chunk.substring(0, 50)));
-                    buffer += chunk;
-                    
-                    var lines = buffer.split('\n');
-                    buffer = lines.pop();
-                    
-                    for (var i = 0; i < lines.length; i++) {
-                        var line = lines[i];
-                        log('Processing line: ' + line.substring(0, 60));
-                        
-                        if (line.startsWith('data: ')) {
-                            try {
-                                var data = JSON.parse(line.substring(6));
-                                log('Parsed JSON: ' + JSON.stringify(data).substring(0, 80));
-                                
-                                if (data.status === 'connected') {
-                                    log('Connected to server, waiting for first token...');
-                                    statusEl.textContent = 'Connected (GPT working...)';
-                                    generatedText.innerHTML = '<div style="color: #666;">GPT is generating first token (may take a few seconds)...</div>';
-                                }
-                                else if (data.error) {
-                                    showError('Error: ' + data.error);
-                                    finishGeneration();
-                                    return;
-                                }
-                                else if (data.done) {
-                                    finishGeneration();
-                                    return;
-                                }
-                                else if (typeof data.step !== 'undefined') {
-                                    if (generatedText.innerHTML.indexOf('GPT is generating') >= 0) {
-                                        generatedText.innerHTML = '';
-                                    }
-                                    updateUI(data);
-                                }
-                            } catch (e) {
-                                log('Parse error: ' + e.message + ', line=' + line.substring(0, 50));
-                                console.error('Parse error:', e, line);
-                            }
-                        }
-                    }
-                }
-                
-                log('Exited read loop, calling finishGeneration');
-                finishGeneration();
-                
-            } catch (error) {
-                if (error.name === 'AbortError') {
-                    log('Fetch aborted by user');
-                    console.log('Fetch aborted');
-                } else {
-                    log('Exception: ' + error.message);
-                    console.error('Generation error:', error);
-                    showError('Error: ' + error.message);
-                }
-                finishGeneration();
-            }
-        }
-        
-        function stopGeneration() {
-            log('stopGeneration called');
-            if (abortController) {
-                abortController.abort();
-                abortController = null;
-            }
-            finishGeneration();
-        }
-        
+        // === FINISH ===
         function finishGeneration() {
-            log('finishGeneration called');
+            debugLog('finishGeneration called');
             isGenerating = false;
             generateBtn.disabled = false;
-            stopBtn.style.display = 'none';
             statusEl.textContent = 'Done';
             statusEl.style.color = '#64ffda';
             
@@ -568,9 +429,9 @@
             }
         }
         
+        // === UPDATE UI ===
         function updateUI(data) {
             stepInfo.textContent = 'Step: ' + (data.step + 1);
-            
             updateCandidates(data);
             addToken(data);
         }
@@ -626,6 +487,166 @@
             div.textContent = text;
             return div.innerHTML;
         }
+        
+        // === PARSE SSE DATA ===
+        function parseSSEData(text) {
+            var lines = text.split('\n');
+            var results = [];
+            
+            for (var i = 0; i < lines.length; i++) {
+                var line = lines[i];
+                if (line.startsWith('data: ')) {
+                    try {
+                        var jsonStr = line.substring(6);
+                        var data = JSON.parse(jsonStr);
+                        results.push(data);
+                    } catch (e) {
+                        debugLog('Parse failed: ' + e.message + ' for: ' + line.substring(0, 50));
+                    }
+                }
+            }
+            
+            return results;
+        }
+        
+        // === START GENERATION - Using XHR (more reliable) ===
+        function startGeneration() {
+            if (isGenerating) {
+                debugLog('Already generating, ignoring');
+                return;
+            }
+            
+            hideError();
+            debugBox.innerHTML = '';
+            debugLog('=== START GENERATION ===');
+            
+            var prompt = document.getElementById('prompt').value;
+            var maxTokens = parseInt(document.getElementById('maxTokens').value);
+            var temperature = parseFloat(tempSlider.value);
+            var top_k = parseInt(topkSlider.value);
+            
+            if (!prompt.trim()) {
+                alert('Please enter a prompt');
+                return;
+            }
+            
+            // === SET STATE ===
+            isGenerating = true;
+            generateBtn.disabled = true;
+            statusEl.textContent = 'Generating...';
+            statusEl.style.color = '#64ffda';
+            generatedText.innerHTML = '<div style="color: #666;">Connecting...</div>';
+            candidateList.innerHTML = '<div style="color: #666; text-align: center; padding: 40px;">Waiting for first token...</div>';
+            
+            // === BUILD URL ===
+            var url = '/generate?prompt=' + encodeURIComponent(prompt) + 
+                      '&max_tokens=' + maxTokens + 
+                      '&temperature=' + temperature + 
+                      '&top_k=' + top_k;
+            
+            debugLog('URL: ' + url);
+            
+            // === USE XMLHttpRequest (more reliable for streaming) ===
+            xhr = new XMLHttpRequest();
+            var lastProcessedPos = 0;
+            
+            xhr.onreadystatechange = function() {
+                debugLog('XHR readyState: ' + xhr.readyState + ', status: ' + xhr.status);
+                
+                if (xhr.readyState >= 2 && xhr.status !== 200) {
+                    debugLog('XHR error status: ' + xhr.status);
+                    showError('Server error: ' + xhr.status);
+                    finishGeneration();
+                    return;
+                }
+                
+                // === RECEIVING DATA (readyState 3 = loading) ===
+                if (xhr.readyState === 3) {
+                    var responseText = xhr.responseText;
+                    debugLog('XHR responseText length: ' + responseText.length);
+                    
+                    if (responseText.length > lastProcessedPos) {
+                        var newText = responseText.substring(lastProcessedPos);
+                        debugLog('New text: ' + JSON.stringify(newText));
+                        
+                        var dataList = parseSSEData(newText);
+                        debugLog('Parsed ' + dataList.length + ' data objects');
+                        
+                        for (var i = 0; i < dataList.length; i++) {
+                            var data = dataList[i];
+                            debugLog('Processing data: ' + JSON.stringify(data).substring(0, 100));
+                            
+                            if (data.status === 'connected') {
+                                debugLog('✓ Connected!');
+                                statusEl.textContent = 'Connected (GPT working...)';
+                                generatedText.innerHTML = '<div style="color: #666;">GPT is generating first token (may take a few seconds)...</div>';
+                            }
+                            else if (data.error) {
+                                showError('Error: ' + data.error);
+                            }
+                            else if (data.done) {
+                                debugLog('✓ Done!');
+                            }
+                            else if (typeof data.step !== 'undefined') {
+                                // Clear waiting message on first token
+                                if (generatedText.innerHTML.indexOf('GPT is generating') >= 0) {
+                                    generatedText.innerHTML = '';
+                                }
+                                updateUI(data);
+                            }
+                        }
+                        
+                        lastProcessedPos = responseText.length;
+                    }
+                }
+                
+                // === COMPLETED (readyState 4 = done) ===
+                if (xhr.readyState === 4) {
+                    debugLog('XHR completed, status=' + xhr.status);
+                    
+                    // Process any remaining data
+                    if (xhr.responseText) {
+                        var remaining = xhr.responseText.substring(lastProcessedPos);
+                        if (remaining) {
+                            var dataList = parseSSEData(remaining);
+                            for (var i = 0; i < dataList.length; i++) {
+                                var data = dataList[i];
+                                if (typeof data.step !== 'undefined') {
+                                    if (generatedText.innerHTML.indexOf('GPT is generating') >= 0) {
+                                        generatedText.innerHTML = '';
+                                    }
+                                    updateUI(data);
+                                }
+                            }
+                        }
+                    }
+                    
+                    finishGeneration();
+                }
+            };
+            
+            xhr.onerror = function(e) {
+                debugLog('XHR onerror: ' + JSON.stringify(e));
+                showError('Network error');
+                finishGeneration();
+            };
+            
+            xhr.onabort = function() {
+                debugLog('XHR onabort');
+                finishGeneration();
+            };
+            
+            // === SEND ===
+            debugLog('Opening XHR GET...');
+            xhr.open('GET', url, true);
+            xhr.send();
+            debugLog('XHR sent');
+        }
+        
+        // === BIND BUTTON ===
+        generateBtn.addEventListener('click', startGeneration);
+        
+        debugLog('Page loaded, ready');
     </script>
 </body>
 </html>
