@@ -26,52 +26,128 @@ class LayerNorm(nn.Module):
     def forward(self, input):
         return F.layer_norm(input, self.weight.shape, self.weight, self.bias, 1e-5)
 
+class LoRALinear(nn.Module):
+    def __init__(self, in_features, out_features, r=8, lora_alpha=32, lora_dropout=0.0, bias=True):
+        super().__init__()
+        self.linear = nn.Linear(in_features, out_features, bias=bias)
+        self.r = r
+        self.lora_alpha = lora_alpha
+        self.lora_dropout = nn.Dropout(lora_dropout) if lora_dropout > 0.0 else nn.Identity()
+        
+        if r > 0:
+            self.lora_A = nn.Parameter(torch.zeros((r, in_features)))
+            self.lora_B = nn.Parameter(torch.zeros((out_features, r)))
+            self.scaling = self.lora_alpha / self.r
+            nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+            nn.init.zeros_(self.lora_B)
+    
+    def forward(self, x):
+        base_output = self.linear(x)
+        if self.r > 0:
+            lora_output = (self.lora_dropout(x) @ self.lora_A.T @ self.lora_B.T) * self.scaling
+            return base_output + lora_output
+        return base_output
+
 class CausalSelfAttention(nn.Module):
 
-    def __init__(self, config):
+    def __init__(self, config, layer_idx=None):
         super().__init__()
         assert config.n_embd % config.n_head == 0
-        # key, query, value projections for all heads, but in a batch
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
-        # output projection
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
-        # regularization
-        self.attn_dropout = nn.Dropout(config.dropout)
-        self.resid_dropout = nn.Dropout(config.dropout)
         self.n_head = config.n_head
         self.n_embd = config.n_embd
         self.dropout = config.dropout
-        # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
-        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        self.use_lora = config.use_lora
+        self.use_sparse_attention = config.use_sparse_attention
+        self.sparse_attention_type = config.sparse_attention_type
+        self.attention_window = config.attention_window
+        self.layer_idx = layer_idx
+        
+        if config.use_lora:
+            self.q_proj = LoRALinear(config.n_embd, config.n_embd, r=config.lora_r, 
+                                     lora_alpha=config.lora_alpha, lora_dropout=config.lora_dropout, 
+                                     bias=config.bias)
+            self.k_proj = LoRALinear(config.n_embd, config.n_embd, r=config.lora_r, 
+                                     lora_alpha=config.lora_alpha, lora_dropout=config.lora_dropout, 
+                                     bias=config.bias) if 'k_proj' in config.lora_target_modules else nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+            self.v_proj = LoRALinear(config.n_embd, config.n_embd, r=config.lora_r, 
+                                     lora_alpha=config.lora_alpha, lora_dropout=config.lora_dropout, 
+                                     bias=config.bias)
+            self.c_proj = LoRALinear(config.n_embd, config.n_embd, r=config.lora_r, 
+                                     lora_alpha=config.lora_alpha, lora_dropout=config.lora_dropout, 
+                                     bias=config.bias) if 'c_proj' in config.lora_target_modules else nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        else:
+            self.q_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+            self.k_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+            self.v_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+            self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        
+        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and not self.use_sparse_attention
         if not self.flash:
-            print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
-            # causal mask to ensure that attention is only applied to the left in the input sequence
+            print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0 or sparse attention is enabled")
             self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                         .view(1, 1, config.block_size, config.block_size))
-
-    def forward(self, x):
-        B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
-
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-
-        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        if self.flash:
-            # efficient attention using Flash Attention CUDA kernels
+    
+    def _create_sparse_mask(self, T, device):
+        if self.sparse_attention_type == 'longformer':
+            mask = torch.zeros((T, T), device=device, dtype=torch.bool)
+            for i in range(T):
+                start = max(0, i - self.attention_window // 2)
+                end = min(T, i + self.attention_window // 2 + 1)
+                mask[i, start:end] = True
+                if i > 0:
+                    mask[i, :i] = mask[i, :i] | (torch.arange(i, device=device) == 0)
+            return mask.view(1, 1, T, T)
+        elif self.sparse_attention_type == 'block':
+            block_size = self.attention_window
+            mask = torch.zeros((T, T), device=device, dtype=torch.bool)
+            for i in range(T):
+                block_idx = i // block_size
+                start = block_idx * block_size
+                end = min(T, (block_idx + 1) * block_size)
+                mask[i, start:end] = True
+                if block_idx > 0:
+                    mask[i, :block_size] = True
+            return mask.view(1, 1, T, T)
+        else:
+            return None
+    
+    def forward(self, x, prefix_keys=None, prefix_values=None):
+        B, T, C = x.size()
+        
+        q = self.q_proj(x)
+        k = self.k_proj(x)
+        v = self.v_proj(x)
+        
+        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        
+        if prefix_keys is not None and prefix_values is not None:
+            k = torch.cat([prefix_keys, k], dim=2)
+            v = torch.cat([prefix_values, v], dim=2)
+        
+        if self.use_sparse_attention:
+            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+            sparse_mask = self._create_sparse_mask(T, x.device)
+            causal_mask = self.bias[:, :, :T, :T] if hasattr(self, 'bias') else torch.tril(torch.ones(T, T, device=x.device)).view(1, 1, T, T)
+            combined_mask = sparse_mask[:, :, :, -T:] & causal_mask if sparse_mask is not None else causal_mask
+            att = att.masked_fill(combined_mask == 0, float('-inf'))
+            att = F.softmax(att, dim=-1)
+            att = self.attn_dropout(att)
+            y = att @ v
+        elif self.flash:
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
         else:
-            # manual implementation of attention
             att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
             att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
             att = F.softmax(att, dim=-1)
             att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
-
-        # output projection
+            y = att @ v
+        
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
         y = self.resid_dropout(self.c_proj(y))
         return y
 
@@ -93,15 +169,15 @@ class MLP(nn.Module):
 
 class Block(nn.Module):
 
-    def __init__(self, config):
+    def __init__(self, config, layer_idx=None):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = CausalSelfAttention(config)
+        self.attn = CausalSelfAttention(config, layer_idx=layer_idx)
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x, prefix_keys=None, prefix_values=None):
+        x = x + self.attn(self.ln_1(x), prefix_keys=prefix_keys, prefix_values=prefix_values)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -114,6 +190,20 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    # LoRA 相关配置
+    use_lora: bool = False
+    lora_r: int = 8
+    lora_alpha: int = 32
+    lora_dropout: float = 0.0
+    lora_target_modules: tuple = ('q_proj', 'v_proj')
+    # Prefix Tuning 相关配置
+    use_prefix_tuning: bool = False
+    prefix_length: int = 10
+    prefix_projection: bool = False
+    # Sparse Attention 相关配置
+    use_sparse_attention: bool = False
+    sparse_attention_type: str = 'longformer'  # 'longformer', 'block'
+    attention_window: int = 512
 
 class GPT(nn.Module):
 
@@ -127,7 +217,7 @@ class GPT(nn.Module):
             wte = nn.Embedding(config.vocab_size, config.n_embd),
             wpe = nn.Embedding(config.block_size, config.n_embd),
             drop = nn.Dropout(config.dropout),
-            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+            h = nn.ModuleList([Block(config, layer_idx=i) for i in range(config.n_layer)]),
             ln_f = LayerNorm(config.n_embd, bias=config.bias),
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
@@ -136,6 +226,19 @@ class GPT(nn.Module):
         # This behavior is deprecated and will be an error in future versions"
         # not 100% sure what this is, so far seems to be harmless. TODO investigate
         self.transformer.wte.weight = self.lm_head.weight # https://paperswithcode.com/method/weight-tying
+        
+        # Prefix Tuning 参数
+        if config.use_prefix_tuning:
+            self.prefix_length = config.prefix_length
+            if config.prefix_projection:
+                self.prefix_embedding = nn.Embedding(config.prefix_length, config.n_embd)
+                self.prefix_proj = nn.Sequential(
+                    nn.Linear(config.n_embd, config.n_embd * 2),
+                    nn.Tanh(),
+                    nn.Linear(config.n_embd * 2, config.n_embd)
+                )
+            else:
+                self.prefix_embedding = nn.Embedding(config.prefix_length, 2 * config.n_embd)
 
         # init all weights
         self.apply(self._init_weights)
@@ -146,6 +249,84 @@ class GPT(nn.Module):
 
         # report number of parameters
         print("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
+    
+    def get_prefix_keys_values(self, batch_size, device):
+        if not self.config.use_prefix_tuning:
+            return None, None
+        
+        prefix_input = torch.arange(self.prefix_length, dtype=torch.long, device=device)
+        prefix_input = prefix_input.unsqueeze(0).expand(batch_size, -1)
+        
+        if self.config.prefix_projection:
+            prefix_emb = self.prefix_embedding(prefix_input)
+            prefix_emb = self.prefix_proj(prefix_emb)
+            prefix_emb = prefix_emb.view(batch_size, self.prefix_length, 2, self.config.n_layer, self.config.n_embd // self.config.n_head)
+        else:
+            prefix_emb = self.prefix_embedding(prefix_input)
+            prefix_emb = prefix_emb.view(batch_size, self.prefix_length, 2, self.config.n_layer, self.config.n_embd // self.config.n_head)
+        
+        prefix_emb = prefix_emb.permute(3, 0, 4, 1, 2)
+        prefix_keys = prefix_emb[:, :, :, :, 0].contiguous()
+        prefix_values = prefix_emb[:, :, :, :, 1].contiguous()
+        
+        return prefix_keys, prefix_values
+    
+    def enable_lora(self, lora_r=8, lora_alpha=32, lora_dropout=0.0):
+        self.config.use_lora = True
+        self.config.lora_r = lora_r
+        self.config.lora_alpha = lora_alpha
+        self.config.lora_dropout = lora_dropout
+        
+        for block in self.transformer.h:
+            attn = block.attn
+            for name, module in [('q_proj', attn.q_proj), ('v_proj', attn.v_proj)]:
+                if not isinstance(module, LoRALinear):
+                    in_features = module.in_features
+                    out_features = module.out_features
+                    bias = module.bias is not None
+                    lora_module = LoRALinear(in_features, out_features, r=lora_r, 
+                                             lora_alpha=lora_alpha, lora_dropout=lora_dropout, 
+                                             bias=bias)
+                    lora_module.linear.weight.data = module.weight.data
+                    if bias:
+                        lora_module.linear.bias.data = module.bias.data
+                    if name == 'q_proj':
+                        attn.q_proj = lora_module
+                    else:
+                        attn.v_proj = lora_module
+    
+    def disable_lora(self):
+        for block in self.transformer.h:
+            attn = block.attn
+            for name, module in [('q_proj', attn.q_proj), ('v_proj', attn.v_proj)]:
+                if isinstance(module, LoRALinear):
+                    in_features = module.linear.in_features
+                    out_features = module.linear.out_features
+                    bias = module.linear.bias is not None
+                    linear_module = nn.Linear(in_features, out_features, bias=bias)
+                    linear_module.weight.data = module.linear.weight.data
+                    if bias:
+                        linear_module.bias.data = module.linear.bias.data
+                    if name == 'q_proj':
+                        attn.q_proj = linear_module
+                    else:
+                        attn.v_proj = linear_module
+    
+    def merge_lora_weights(self):
+        for block in self.transformer.h:
+            attn = block.attn
+            for name, module in [('q_proj', attn.q_proj), ('v_proj', attn.v_proj)]:
+                if isinstance(module, LoRALinear) and module.r > 0:
+                    with torch.no_grad():
+                        merged_weight = module.linear.weight + (module.lora_B @ module.lora_A) * module.scaling
+                        module.linear.weight.data = merged_weight
+                        module.lora_A.zero_()
+                        module.lora_B.zero_()
+    
+    def freeze_base_model(self):
+        for name, param in self.named_parameters():
+            if 'lora_' not in name and 'prefix_' not in name:
+                param.requires_grad = False
 
     def get_num_params(self, non_embedding=True):
         """
@@ -167,27 +348,42 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, prefix_keys=None, prefix_values=None):
         device = idx.device
         b, t = idx.size()
-        assert t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device) # shape (t)
+        
+        effective_block_size = self.config.block_size
+        if self.config.use_prefix_tuning:
+            effective_block_size = self.config.block_size - self.prefix_length
+        assert t <= effective_block_size, f"Cannot forward sequence of length {t}, effective block size is only {effective_block_size}"
+        
+        if self.config.use_prefix_tuning and prefix_keys is None and prefix_values is None:
+            prefix_keys, prefix_values = self.get_prefix_keys_values(b, device)
+        
+        if self.config.use_prefix_tuning:
+            pos = torch.arange(self.prefix_length, self.prefix_length + t, dtype=torch.long, device=device)
+        else:
+            pos = torch.arange(0, t, dtype=torch.long, device=device)
 
-        # forward the GPT model itself
-        tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
-        pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd)
+        tok_emb = self.transformer.wte(idx)
+        pos_emb = self.transformer.wpe(pos)
         x = self.transformer.drop(tok_emb + pos_emb)
-        for block in self.transformer.h:
-            x = block(x)
+        
+        for i, block in enumerate(self.transformer.h):
+            if prefix_keys is not None and prefix_values is not None:
+                layer_prefix_key = prefix_keys[i] if prefix_keys.dim() == 5 else None
+                layer_prefix_value = prefix_values[i] if prefix_values.dim() == 5 else None
+                x = block(x, prefix_keys=layer_prefix_key, prefix_values=layer_prefix_value)
+            else:
+                x = block(x)
+        
         x = self.transformer.ln_f(x)
 
         if targets is not None:
-            # if we are given some desired targets also calculate the loss
             logits = self.lm_head(x)
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
         else:
-            # inference-time mini-optimization: only forward the lm_head on the very last position
-            logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
+            logits = self.lm_head(x[:, [-1], :])
             loss = None
 
         return logits, loss
@@ -303,28 +499,25 @@ class GPT(nn.Module):
         return mfu
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, **kwargs):
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
         """
+        effective_block_size = self.config.block_size
+        if self.config.use_prefix_tuning:
+            effective_block_size = self.config.block_size - self.prefix_length
+        
         for _ in range(max_new_tokens):
-            # if the sequence context is growing too long we must crop it at block_size
-            idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
-            # forward the model to get the logits for the index in the sequence
-            logits, _ = self(idx_cond)
-            # pluck the logits at the final step and scale by desired temperature
+            idx_cond = idx if idx.size(1) <= effective_block_size else idx[:, -effective_block_size:]
+            logits, _ = self(idx_cond, **kwargs)
             logits = logits[:, -1, :] / temperature
-            # optionally crop the logits to only the top k options
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float('Inf')
-            # apply softmax to convert logits to (normalized) probabilities
             probs = F.softmax(logits, dim=-1)
-            # sample from the distribution
             idx_next = torch.multinomial(probs, num_samples=1)
-            # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
 
         return idx
