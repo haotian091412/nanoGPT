@@ -4,9 +4,17 @@ GPT-2 文本生成模块 - 支持多随机种子生成
 import os
 import torch
 import tiktoken
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from dataclasses import dataclass
 from transformers import GPT2LMHeadModel
+
+
+@dataclass
+class TokenSpan:
+    token_id: int
+    start: int
+    end: int
+    is_common: bool = False
 
 
 @dataclass
@@ -14,8 +22,10 @@ class GenerationResult:
     seed: int
     prompt: str
     generated_text: str
-    tokens: List[str]
     token_ids: List[int]
+    token_spans: List[TokenSpan]
+    prompt_token_count: int
+    generated_token_count: int
     generation_config: Dict[str, Any]
 
 
@@ -49,12 +59,29 @@ class GPT2Generator:
     def decode(self, tokens: List[int]) -> str:
         return self.tokenizer.decode(tokens)
     
-    def tokenize_with_surfaces(self, text: str) -> List[str]:
-        tokens = self.encode(text)
-        surfaces = []
-        for idx, token_id in enumerate(tokens):
-            surfaces.append(self.decode([token_id]))
-        return surfaces
+    def get_token_spans(self, text: str, token_ids: List[int]) -> List[TokenSpan]:
+        spans = []
+        current_pos = 0
+        decoded_so_far = ""
+        
+        for i, token_id in enumerate(token_ids):
+            token_text = self.decode([token_id])
+            
+            full_text_up_to = self.decode(token_ids[:i+1])
+            
+            start = len(decoded_so_far)
+            end = len(full_text_up_to)
+            
+            decoded_so_far = full_text_up_to
+            
+            spans.append(TokenSpan(
+                token_id=token_id,
+                start=start,
+                end=end,
+                is_common=False
+            ))
+        
+        return spans
     
     def generate(
         self,
@@ -69,8 +96,10 @@ class GPT2Generator:
         if self.device == 'cuda':
             torch.cuda.manual_seed(seed)
         
-        input_ids = self.encode(prompt)
-        input_tensor = torch.tensor([input_ids], dtype=torch.long, device=self.device)
+        prompt_token_ids = self.encode(prompt)
+        prompt_token_count = len(prompt_token_ids)
+        
+        input_tensor = torch.tensor([prompt_token_ids], dtype=torch.long, device=self.device)
         
         with torch.no_grad():
             outputs = self.model.generate(
@@ -86,14 +115,18 @@ class GPT2Generator:
         generated_ids = outputs[0].tolist()
         generated_text = self.decode(generated_ids)
         
-        tokens_with_surfaces = self.tokenize_with_surfaces(generated_text)
+        token_spans = self.get_token_spans(generated_text, generated_ids)
+        
+        generated_token_count = len(generated_ids) - prompt_token_count
         
         return GenerationResult(
             seed=seed,
             prompt=prompt,
             generated_text=generated_text,
-            tokens=tokens_with_surfaces,
             token_ids=generated_ids,
+            token_spans=token_spans,
+            prompt_token_count=prompt_token_count,
+            generated_token_count=generated_token_count,
             generation_config={
                 'max_new_tokens': max_new_tokens,
                 'temperature': temperature,
