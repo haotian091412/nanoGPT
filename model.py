@@ -328,3 +328,64 @@ class GPT(nn.Module):
             idx = torch.cat((idx, idx_next), dim=1)
 
         return idx
+
+    @torch.no_grad()
+    def generate_with_monitoring(
+        self, 
+        idx, 
+        max_new_tokens, 
+        temperature=1.0, 
+        top_k=None,
+        monitor=None,
+        decode_func=None,
+        step_callback=None,
+    ):
+        """
+        Generate text with real-time monitoring.
+        
+        Args:
+            idx: Conditioning sequence of indices
+            max_new_tokens: Maximum number of tokens to generate
+            temperature: Sampling temperature
+            top_k: Top-k sampling parameter
+            monitor: GenerationMonitor instance for tracking
+            decode_func: Function to decode tokens to text
+            step_callback: Optional callback function for each step
+        
+        Returns:
+            Tuple of (generated_indices, monitor_history)
+        """
+        prompt_length = idx.size(1)
+        
+        for step in range(max_new_tokens):
+            idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
+            logits, _ = self(idx_cond)
+            logits = logits[:, -1, :] / temperature
+            
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = -float('Inf')
+            
+            probs = F.softmax(logits, dim=-1)
+            idx_next = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat((idx, idx_next), dim=1)
+            
+            if monitor is not None:
+                new_token = idx_next[0, 0].item()
+                probs_np = probs[0].cpu().numpy()
+                
+                current_text = ""
+                if decode_func is not None:
+                    current_text = decode_func(idx[0].tolist())
+                
+                step_info = monitor.step_monitor(
+                    new_token=new_token,
+                    probs=probs_np,
+                    current_text=current_text,
+                )
+                
+                if step_callback is not None:
+                    step_callback(step_info)
+        
+        history = monitor.history if monitor is not None else []
+        return idx, history
