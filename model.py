@@ -328,3 +328,52 @@ class GPT(nn.Module):
             idx = torch.cat((idx, idx_next), dim=1)
 
         return idx
+
+    @torch.no_grad()
+    def generate_stream(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+        """
+        Stream version of generate that yields each step's information for visualization.
+        
+        Yields at each generation step:
+        {
+            'step': int,
+            'token_id': int,
+            'top_k_tokens': list of int,
+            'top_k_probs': list of float,
+            'top_k_logits': list of float,
+            'sequence': list of int
+        }
+        """
+        for step in range(max_new_tokens):
+            idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
+            logits, _ = self(idx_cond)
+            logits = logits[:, -1, :] / temperature
+            
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = -float('Inf')
+            
+            probs = F.softmax(logits, dim=-1)
+            
+            top_k_actual = min(top_k if top_k else 10, probs.size(-1))
+            top_k_probs, top_k_indices = torch.topk(probs, top_k_actual, dim=-1)
+            top_k_logits, _ = torch.topk(logits, top_k_actual, dim=-1)
+            
+            idx_next = torch.multinomial(probs, num_samples=1)
+            
+            yield {
+                'step': step,
+                'token_id': int(idx_next[0, 0]),
+                'top_k_tokens': [int(t) for t in top_k_indices[0]],
+                'top_k_probs': [float(p) for p in top_k_probs[0]],
+                'top_k_logits': [float(l) for l in top_k_logits[0]],
+                'sequence': [int(t) for t in idx[0]],
+            }
+            
+            idx = torch.cat((idx, idx_next), dim=1)
+        
+        yield {
+            'step': max_new_tokens,
+            'done': True,
+            'sequence': [int(t) for t in idx[0]],
+        }
