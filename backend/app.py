@@ -1,30 +1,30 @@
 """
-Backend API for decoding strategies visualization
+Backend API for GPT generation visualization
 """
 import os
-import sys
 import pickle
 from contextlib import nullcontext
-
-# Add parent directory to path to import model
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 import torch
 import tiktoken
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from model import GPTConfig, GPT
 
 app = Flask(__name__)
 CORS(app)
 
-# Model setup
-init_from = 'gpt2'
-out_dir = 'out'
+# -----------------------------------------------------------------------------
+# Model configuration
+init_from = 'gpt2'  # either 'resume' (from an out_dir) or a gpt2 variant (e.g. 'gpt2-xl')
+out_dir = 'out'  # ignored if init_from is not 'resume'
 seed = 1337
-device = 'cpu'
-dtype = 'float16'
+device = 'cpu'  # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1', etc.
+dtype = 'float32'
 compile = False
+# -----------------------------------------------------------------------------
 
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
@@ -34,158 +34,130 @@ device_type = 'cuda' if 'cuda' in device else 'cpu'
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
 ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
-# Load model
-print(f"Loading model from {init_from}...")
-if init_from == 'resume':
-    ckpt_path = os.path.join(out_dir, 'ckpt.pt')
-    checkpoint = torch.load(ckpt_path, map_location=device)
-    gptconf = GPTConfig(**checkpoint['model_args'])
-    model = GPT(gptconf)
-    state_dict = checkpoint['model']
-    unwanted_prefix = '_orig_mod.'
-    for k, v in list(state_dict.items()):
-        if k.startswith(unwanted_prefix):
-            state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
-    model.load_state_dict(state_dict)
-elif init_from.startswith('gpt2'):
-    model = GPT.from_pretrained(init_from, dict(dropout=0.0))
+# Global model and tokenizer
+model = None
+enc = None
+encode = None
+decode = None
 
-model.eval()
-model.to(device)
-if compile:
-    model = torch.compile(model)
-
-# Encoder/Decoder setup
-load_meta = False
-if init_from == 'resume':
-    meta_path = os.path.join('data', 'shakespeare_char', 'meta.pkl')
-    load_meta = os.path.exists(meta_path)
-
-if load_meta:
-    print(f"Loading meta from {meta_path}...")
-    with open(meta_path, 'rb') as f:
-        meta = pickle.load(f)
-    stoi, itos = meta['stoi'], meta['itos']
-    encode = lambda s: [stoi[c] for c in s]
-    decode = lambda l: ''.join([itos[i] for i in l])
-else:
-    print("Using GPT-2 encodings...")
+def load_model():
+    global model, enc, encode, decode
+    
+    if init_from == 'resume':
+        ckpt_path = os.path.join(out_dir, 'ckpt.pt')
+        checkpoint = torch.load(ckpt_path, map_location=device)
+        gptconf = GPTConfig(**checkpoint['model_args'])
+        model = GPT(gptconf)
+        state_dict = checkpoint['model']
+        unwanted_prefix = '_orig_mod.'
+        for k, v in list(state_dict.items()):
+            if k.startswith(unwanted_prefix):
+                state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
+        model.load_state_dict(state_dict)
+    elif init_from.startswith('gpt2'):
+        model = GPT.from_pretrained(init_from, dict(dropout=0.0))
+    
+    model.eval()
+    model.to(device)
+    if compile:
+        model = torch.compile(model)
+    
+    # Load tokenizer
     enc = tiktoken.get_encoding("gpt2")
     encode = lambda s: enc.encode(s, allowed_special={"<|endoftext|>"})
     decode = lambda l: enc.decode(l)
-
-def generate_with_details(prompt, max_new_tokens, temperature, top_k, top_p, decoding_strategy):
-    start_ids = encode(prompt)
-    x = torch.tensor(start_ids, dtype=torch.long, device=device)[None, ...]
     
-    with torch.no_grad():
-        with ctx:
-            y, details = model.generate(
-                x, 
-                max_new_tokens, 
-                temperature=temperature, 
-                top_k=top_k,
-                top_p=top_p,
-                decoding_strategy=decoding_strategy,
-                return_details=True
-            )
-    
-    # Add token text to details
-    for step in details:
-        step['selected_token_text'] = decode([step['selected_token_id']])
-        for tok in step['top_tokens']:
-            tok['token_text'] = decode([tok['token_id']])
-    
-    # Get full generated text
-    generated_tokens = y[0].tolist()
-    prompt_tokens = start_ids
-    new_tokens = generated_tokens[len(prompt_tokens):]
-    
-    return {
-        'prompt': prompt,
-        'prompt_tokens': prompt_tokens,
-        'generated_text': decode(new_tokens),
-        'generated_tokens': new_tokens,
-        'full_text': decode(generated_tokens),
-        'full_tokens': generated_tokens,
-        'details': details,
-        'config': {
-            'temperature': temperature,
-            'top_k': top_k,
-            'top_p': top_p,
-            'decoding_strategy': decoding_strategy,
-            'max_new_tokens': max_new_tokens
-        }
-    }
+    print(f"Model loaded: {init_from}")
+    print(f"Device: {device}")
 
 @app.route('/api/generate', methods=['POST'])
-def api_generate():
+def generate():
     data = request.json
     prompt = data.get('prompt', '\n')
     max_new_tokens = data.get('max_new_tokens', 50)
-    temperature = data.get('temperature', 0.8)
-    top_k = data.get('top_k', 40)
-    top_p = data.get('top_p', 0.9)
-    decoding_strategy = data.get('decoding_strategy', 'top_k')
+    temperature = data.get('temperature', 1.0)
+    top_k = data.get('top_k', 200)
+    return_top_k = data.get('return_top_k', 10)
     
-    try:
-        result = generate_with_details(
-            prompt=prompt,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            decoding_strategy=decoding_strategy
-        )
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-@app.route('/api/compare', methods=['POST'])
-def api_compare():
-    data = request.json
-    prompt = data.get('prompt', '\n')
-    max_new_tokens = data.get('max_new_tokens', 50)
+    # Encode prompt
+    start_ids = encode(prompt)
+    initial_length = len(start_ids)
+    x = torch.tensor(start_ids, dtype=torch.long, device=device)[None, ...]
     
-    strategies = [
-        {'name': 'greedy', 'label': 'Greedy', 'config': {'decoding_strategy': 'greedy', 'top_k': None, 'top_p': None}},
-        {'name': 'top_k', 'label': 'Top-K', 'config': {'decoding_strategy': 'top_k', 'top_k': data.get('top_k', 40), 'top_p': None}},
-        {'name': 'top_p', 'label': 'Top-P', 'config': {'decoding_strategy': 'top_p', 'top_k': None, 'top_p': data.get('top_p', 0.9)}}
-    ]
-    
-    temperature = data.get('temperature', 0.8)
-    
-    results = {}
-    for strat in strategies:
-        try:
-            result = generate_with_details(
-                prompt=prompt,
+    # Generate with details
+    with torch.no_grad():
+        with ctx:
+            y, details = model.generate_with_details(
+                x,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
-                top_k=strat['config']['top_k'],
-                top_p=strat['config']['top_p'],
-                decoding_strategy=strat['config']['decoding_strategy']
+                top_k=top_k,
+                return_top_k=return_top_k
             )
-            results[strat['name']] = {
-                'label': strat['label'],
-                'result': result
-            }
-        except Exception as e:
-            results[strat['name']] = {
-                'label': strat['label'],
-                'error': str(e)
-            }
     
-    return jsonify(results)
+    # Convert token IDs to text and enrich details
+    full_tokens = y[0].tolist()
+    result = {
+        'prompt': prompt,
+        'initial_tokens': initial_length,
+        'max_new_tokens': max_new_tokens,
+        'temperature': temperature,
+        'top_k': top_k,
+        'return_top_k': return_top_k,
+        'full_text': decode(full_tokens),
+        'full_tokens': full_tokens,
+        'steps': []
+    }
+    
+    for i, step_info in enumerate(details):
+        # Get tokens up to this step (including the selected token)
+        tokens_up_to_step = full_tokens[:initial_length + i + 1]
+        text_up_to_step = decode(tokens_up_to_step)
+        
+        # Decode top-k tokens
+        top_k_token_texts = []
+        for token_id in step_info['top_k_tokens']:
+            try:
+                token_text = decode([token_id])
+            except:
+                token_text = f"<{token_id}>"
+            top_k_token_texts.append(token_text)
+        
+        # Decode selected token
+        try:
+            selected_token_text = decode([step_info['selected_token']])
+        except:
+            selected_token_text = f"<{step_info['selected_token']}>"
+        
+        enriched_step = {
+            'step': step_info['step'],
+            'current_text': text_up_to_step,
+            'current_tokens': tokens_up_to_step,
+            'top_k_tokens': step_info['top_k_tokens'],
+            'top_k_token_texts': top_k_token_texts,
+            'top_k_probabilities': step_info['top_k_probabilities'],
+            'selected_token': step_info['selected_token'],
+            'selected_token_text': selected_token_text,
+            'selected_probability': step_info['selected_probability']
+        }
+        result['steps'].append(enriched_step)
+    
+    return jsonify(result)
+
+@app.route('/api/health', methods=['GET'])
+def health():
+    return jsonify({'status': 'ok', 'model': init_from, 'device': device})
 
 @app.route('/')
 def index():
-    return send_from_directory('frontend', 'index.html')
+    return send_from_directory('static', 'index.html')
 
 @app.route('/<path:path>')
 def static_files(path):
-    return send_from_directory('frontend', path)
+    return send_from_directory('static', path)
 
 if __name__ == '__main__':
-    print("Starting server on http://localhost:9001")
-    app.run(host='0.0.0.0', port=9001, debug=True, use_reloader=False)
+    print("Loading model...")
+    load_model()
+    print("Starting server on http://localhost:9002")
+    app.run(host='0.0.0.0', port=9002, debug=True)
