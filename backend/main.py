@@ -11,7 +11,7 @@ import uvicorn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from generator import GPT2Generator, GenerationResult
+from generator import GPT2Generator, GenerationResult, TokenSpan
 from analyzer import TextAnalyzer, MultiComparisonResult
 
 
@@ -48,21 +48,29 @@ class GenerateRequest(BaseModel):
     top_k: int = 200
 
 
+class TokenSpanModel(BaseModel):
+    token_id: int
+    start: int
+    end: int
+    is_common: bool = False
+
+
 class SeedResult(BaseModel):
     seed: int
     prompt: str
     generated_text: str
-    tokens: List[str]
     token_ids: List[int]
+    token_spans: List[TokenSpanModel]
     prompt_token_count: int
     generated_token_count: int
+    prompt_char_count: int
 
 
 class PairwiseComparison(BaseModel):
     seed1: int
     seed2: int
     lcs_length: int
-    lcs_tokens: List[str]
+    lcs_token_ids: List[int]
     similarity: float
     diff_ratio: float
     different_tokens_count: int
@@ -79,11 +87,12 @@ class OverallStats(BaseModel):
 
 class GenerateResponse(BaseModel):
     prompt: str
-    prompt_tokens: List[str]
     prompt_token_count: int
+    prompt_char_count: int
     results: List[SeedResult]
     pairwise_comparisons: List[PairwiseComparison]
     overall_stats: OverallStats
+    common_token_ids: List[int]
 
 
 @app.get("/")
@@ -113,31 +122,48 @@ async def generate_with_seeds(request: GenerateRequest):
             top_k=request.top_k,
         )
         
-        prompt_tokens = gen.tokenize_with_surfaces(request.prompt)
-        prompt_token_count = len(prompt_tokens)
+        prompt_char_count = len(request.prompt)
         
+        all_token_ids: dict = {}
         seed_results: List[SeedResult] = []
-        all_tokens: dict = {}
         
         for result in results:
-            generated_only_tokens = result.tokens[prompt_token_count:] if prompt_token_count < len(result.tokens) else []
+            all_token_ids[result.seed] = result.token_ids
+            
+            token_spans_model = [
+                TokenSpanModel(
+                    token_id=span.token_id,
+                    start=span.start,
+                    end=span.end,
+                    is_common=False
+                )
+                for span in result.token_spans
+            ]
             
             seed_result = SeedResult(
                 seed=result.seed,
                 prompt=request.prompt,
                 generated_text=result.generated_text,
-                tokens=result.tokens,
                 token_ids=result.token_ids,
-                prompt_token_count=prompt_token_count,
-                generated_token_count=len(generated_only_tokens),
+                token_spans=token_spans_model,
+                prompt_token_count=result.prompt_token_count,
+                generated_token_count=result.generated_token_count,
+                prompt_char_count=prompt_char_count,
             )
             seed_results.append(seed_result)
-            all_tokens[result.seed] = result.tokens
         
         comparison = TextAnalyzer.compare_multiple(
-            all_tokens=all_tokens,
-            prompt_tokens=prompt_tokens
+            all_token_ids=all_token_ids,
+            prompt_token_count=results[0].prompt_token_count if results else 0
         )
+        
+        common_token_ids_list = list(comparison.common_token_ids)
+        
+        for seed_result in seed_results:
+            for i, token_id in enumerate(seed_result.token_ids):
+                if token_id in comparison.common_token_ids:
+                    if i >= seed_result.prompt_token_count:
+                        seed_result.token_spans[i].is_common = True
         
         pairwise_comparisons: List[PairwiseComparison] = []
         for pc in comparison.pairwise_comparisons:
@@ -145,7 +171,7 @@ async def generate_with_seeds(request: GenerateRequest):
                 seed1=pc.seed1,
                 seed2=pc.seed2,
                 lcs_length=pc.lcs_length,
-                lcs_tokens=pc.lcs_tokens,
+                lcs_token_ids=pc.lcs_token_ids,
                 similarity=pc.similarity,
                 diff_ratio=pc.diff_ratio,
                 different_tokens_count=pc.different_tokens_count,
@@ -162,14 +188,17 @@ async def generate_with_seeds(request: GenerateRequest):
         
         return GenerateResponse(
             prompt=request.prompt,
-            prompt_tokens=prompt_tokens,
-            prompt_token_count=prompt_token_count,
+            prompt_token_count=results[0].prompt_token_count if results else 0,
+            prompt_char_count=prompt_char_count,
             results=seed_results,
             pairwise_comparisons=pairwise_comparisons,
             overall_stats=overall_stats,
+            common_token_ids=common_token_ids_list,
         )
         
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 

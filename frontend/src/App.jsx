@@ -71,7 +71,7 @@ function App() {
             />
             <ResultsDisplay 
               results={results.results}
-              promptTokens={results.prompt_tokens}
+              commonTokenIds={results.common_token_ids}
               promptTokenCount={results.prompt_token_count}
               pairwiseComparisons={results.pairwise_comparisons}
             />

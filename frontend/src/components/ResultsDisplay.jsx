@@ -1,17 +1,15 @@
 import React, { useState, useMemo } from 'react';
 
-function TokenDisplay({ token, isPrompt, isCommon, index }) {
-  const displayToken = token === ' ' ? '\u00A0' : token;
-  
+function TextSegment({ text, type, start, end, tokenId }) {
   let bgColor = 'bg-white';
   let borderColor = 'border-slate-200';
   let textColor = 'text-slate-800';
   
-  if (isPrompt) {
+  if (type === 'prompt') {
     bgColor = 'bg-slate-100';
     borderColor = 'border-slate-300';
     textColor = 'text-slate-600';
-  } else if (!isCommon) {
+  } else if (type === 'different') {
     bgColor = 'bg-amber-50';
     borderColor = 'border-amber-300';
     textColor = 'text-amber-800';
@@ -20,19 +18,61 @@ function TokenDisplay({ token, isPrompt, isCommon, index }) {
   return (
     <span
       className={`inline-flex items-center px-1 py-0.5 m-0.5 rounded text-sm font-mono border ${bgColor} ${borderColor} ${textColor} transition-colors hover:opacity-80`}
-      title={`Token ${index}: ${JSON.stringify(token)}${isPrompt ? ' (Prompt)' : ''}${!isCommon && !isPrompt ? ' (不同)' : ''}`}
+      title={`位置 [${start}-${end}] | Token ID: ${tokenId} | ${type === 'prompt' ? 'Prompt' : type === 'different' ? '不同' : '公共'}`}
     >
-      {displayToken}
+      {text}
     </span>
   );
 }
 
-function ResultColumn({ result, promptTokenCount, commonTokenSet, isActive, onClick }) {
-  const generatedOnlyTokens = result.tokens.slice(promptTokenCount);
-  const commonInGenerated = generatedOnlyTokens.filter(t => commonTokenSet.has(t)).length;
+function buildTextSegments(text, tokenSpans, promptTokenCount, promptCharCount) {
+  const segments = [];
   
-  const uniquePercentage = generatedOnlyTokens.length > 0 
-    ? ((generatedOnlyTokens.length - commonInGenerated) / generatedOnlyTokens.length * 100).toFixed(1)
+  for (let i = 0; i < tokenSpans.length; i++) {
+    const span = tokenSpans[i];
+    const segmentText = text.substring(span.start, span.end);
+    
+    let type = 'common';
+    if (i < promptTokenCount) {
+      type = 'prompt';
+    } else if (!span.is_common) {
+      type = 'different';
+    }
+    
+    if (segmentText) {
+      segments.push({
+        text: segmentText,
+        type,
+        start: span.start,
+        end: span.end,
+        tokenId: span.token_id,
+        tokenIndex: i,
+      });
+    }
+  }
+  
+  return segments;
+}
+
+function ResultColumn({ result, isActive, onClick }) {
+  const segments = useMemo(() => {
+    return buildTextSegments(
+      result.generated_text,
+      result.token_spans,
+      result.prompt_token_count,
+      result.prompt_char_count
+    );
+  }, [result]);
+  
+  const promptSegments = segments.filter(s => s.type === 'prompt');
+  const generatedSegments = segments.filter(s => s.type !== 'prompt');
+  
+  const commonCount = generatedSegments.filter(s => s.type === 'common').length;
+  const differentCount = generatedSegments.filter(s => s.type === 'different').length;
+  const totalGenerated = generatedSegments.length;
+  
+  const uniquePercentage = totalGenerated > 0 
+    ? ((differentCount / totalGenerated) * 100).toFixed(1)
     : 0;
 
   return (
@@ -51,7 +91,7 @@ function ResultColumn({ result, promptTokenCount, commonTokenSet, isActive, onCl
           </h3>
           <div className="flex items-center gap-2 text-xs">
             <span className="px-2 py-1 bg-slate-100 text-slate-600 rounded">
-              {result.generated_token_count} tokens
+              {totalGenerated} tokens
             </span>
             <span className={`px-2 py-1 rounded ${
               parseFloat(uniquePercentage) > 30 
@@ -68,33 +108,34 @@ function ResultColumn({ result, promptTokenCount, commonTokenSet, isActive, onCl
         <div className="mb-3">
           <p className="text-xs text-slate-500 mb-1 font-medium">Prompt:</p>
           <div className="flex flex-wrap">
-            {result.tokens.slice(0, promptTokenCount).map((token, idx) => (
-              <TokenDisplay
+            {promptSegments.map((seg, idx) => (
+              <TextSegment
                 key={`prompt-${idx}`}
-                token={token}
-                isPrompt={true}
-                isCommon={true}
-                index={idx}
+                text={seg.text}
+                type={seg.type}
+                start={seg.start}
+                end={seg.end}
+                tokenId={seg.tokenId}
               />
             ))}
           </div>
         </div>
         
         <div className="border-t border-slate-100 pt-3">
-          <p className="text-xs text-slate-500 mb-1 font-medium">生成内容:</p>
+          <p className="text-xs text-slate-500 mb-1 font-medium">
+            生成内容: <span className="text-emerald-600">{commonCount} 公共</span> / <span className="text-amber-600">{differentCount} 不同</span>
+          </p>
           <div className="flex flex-wrap">
-            {generatedOnlyTokens.map((token, idx) => {
-              const globalIdx = promptTokenCount + idx;
-              return (
-                <TokenDisplay
-                  key={`gen-${idx}`}
-                  token={token}
-                  isPrompt={false}
-                  isCommon={commonTokenSet.has(token)}
-                  index={globalIdx}
-                />
-              );
-            })}
+            {generatedSegments.map((seg, idx) => (
+              <TextSegment
+                key={`gen-${idx}`}
+                text={seg.text}
+                type={seg.type}
+                start={seg.start}
+                end={seg.end}
+                tokenId={seg.tokenId}
+              />
+            ))}
           </div>
         </div>
       </div>
@@ -102,11 +143,11 @@ function ResultColumn({ result, promptTokenCount, commonTokenSet, isActive, onCl
   );
 }
 
-function DetailedComparison({ results, pairwiseComparisons, selectedSeeds, promptTokenCount }) {
+function DetailedComparison({ results, pairwiseComparisons, selectedSeeds }) {
   const [referenceSeed, setReferenceSeed] = useState(selectedSeeds[0] || null);
   
-  const comparison = useMemo(() => {
-    if (!referenceSeed || !pairwiseComparisons) return null;
+  const comparisons = useMemo(() => {
+    if (!referenceSeed || !pairwiseComparisons) return [];
     
     const comps = pairwiseComparisons.filter(
       pc => pc.seed1 === referenceSeed || pc.seed2 === referenceSeed
@@ -117,14 +158,44 @@ function DetailedComparison({ results, pairwiseComparisons, selectedSeeds, promp
       return {
         ...pc,
         otherSeed,
-        isSeed1First: pc.seed1 === referenceSeed,
       };
     }).sort((a, b) => a.otherSeed - b.otherSeed);
   }, [referenceSeed, pairwiseComparisons]);
 
-  if (!comparison || comparison.length === 0) return null;
+  const referenceResult = results?.find(r => r.seed === referenceSeed);
 
-  const referenceResult = results.find(r => r.seed === referenceSeed);
+  function buildLcsHighlightedText(result, lcsTokenIds) {
+    if (!result || !lcsTokenIds) return [];
+    
+    const segments = [];
+    const lcsSet = new Set(lcsTokenIds);
+    
+    for (let i = 0; i < result.token_spans.length; i++) {
+      const span = result.token_spans[i];
+      const segmentText = result.generated_text.substring(span.start, span.end);
+      
+      let type = 'different';
+      if (i < result.prompt_token_count) {
+        type = 'prompt';
+      } else if (lcsSet.has(span.token_id)) {
+        type = 'common';
+      }
+      
+      if (segmentText) {
+        segments.push({
+          text: segmentText,
+          type,
+          start: span.start,
+          end: span.end,
+          tokenId: span.token_id,
+        });
+      }
+    }
+    
+    return segments;
+  }
+
+  if (!comparisons || comparisons.length === 0) return null;
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
@@ -149,8 +220,18 @@ function DetailedComparison({ results, pairwiseComparisons, selectedSeeds, promp
       </div>
 
       <div className="space-y-4">
-        {comparison.map((comp, idx) => {
-          const otherResult = results.find(r => r.seed === comp.otherSeed);
+        {comparisons.map((comp, idx) => {
+          const otherResult = results?.find(r => r.seed === comp.otherSeed);
+          
+          const refSegments = referenceResult 
+            ? buildLcsHighlightedText(referenceResult, comp.lcs_token_ids)
+            : [];
+          const otherSegments = otherResult
+            ? buildLcsHighlightedText(otherResult, comp.lcs_token_ids)
+            : [];
+          
+          const refPromptCount = referenceResult?.prompt_token_count || 0;
+          const otherPromptCount = otherResult?.prompt_token_count || 0;
           
           return (
             <div key={idx} className="border border-slate-200 rounded-lg overflow-hidden">
@@ -176,16 +257,17 @@ function DetailedComparison({ results, pairwiseComparisons, selectedSeeds, promp
               <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <p className="text-sm font-medium text-slate-700 mb-2">
-                    Seed {referenceSeed} (参考) - 生成的 Token
+                    Seed {referenceSeed} (参考)
                   </p>
                   <div className="flex flex-wrap p-3 bg-slate-50 rounded-lg max-h-48 overflow-y-auto">
-                    {referenceResult && referenceResult.tokens.slice(promptTokenCount).map((token, i) => (
-                      <TokenDisplay
+                    {refSegments.map((seg, i) => (
+                      <TextSegment
                         key={i}
-                        token={token}
-                        isPrompt={false}
-                        isCommon={comp.lcs_tokens.includes(token)}
-                        index={i}
+                        text={seg.text}
+                        type={seg.type}
+                        start={seg.start}
+                        end={seg.end}
+                        tokenId={seg.tokenId}
                       />
                     ))}
                   </div>
@@ -193,40 +275,22 @@ function DetailedComparison({ results, pairwiseComparisons, selectedSeeds, promp
                 
                 <div>
                   <p className="text-sm font-medium text-slate-700 mb-2">
-                    Seed {comp.otherSeed} - 生成的 Token
+                    Seed {comp.otherSeed}
                   </p>
                   <div className="flex flex-wrap p-3 bg-slate-50 rounded-lg max-h-48 overflow-y-auto">
-                    {otherResult && otherResult.tokens.slice(promptTokenCount).map((token, i) => (
-                      <TokenDisplay
+                    {otherSegments.map((seg, i) => (
+                      <TextSegment
                         key={i}
-                        token={token}
-                        isPrompt={false}
-                        isCommon={comp.lcs_tokens.includes(token)}
-                        index={i}
+                        text={seg.text}
+                        type={seg.type}
+                        start={seg.start}
+                        end={seg.end}
+                        tokenId={seg.tokenId}
                       />
                     ))}
                   </div>
                 </div>
               </div>
-
-              {comp.lcs_tokens.length > 0 && (
-                <div className="px-4 pb-4">
-                  <p className="text-sm font-medium text-slate-700 mb-2">
-                    最长公共子序列 (LCS) - 共 {comp.lcs_tokens.length} 个 token
-                  </p>
-                  <div className="flex flex-wrap p-3 bg-emerald-50 border border-emerald-200 rounded-lg">
-                    {comp.lcs_tokens.map((token, i) => (
-                      <span
-                        key={i}
-                        className="inline-flex items-center px-1 py-0.5 m-0.5 rounded text-sm font-mono bg-emerald-100 border border-emerald-300 text-emerald-800"
-                        title={`LCS Token ${i}: ${JSON.stringify(token)}`}
-                      >
-                        {token === ' ' ? '\u00A0' : token}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           );
         })}
@@ -235,32 +299,11 @@ function DetailedComparison({ results, pairwiseComparisons, selectedSeeds, promp
   );
 }
 
-function ResultsDisplay({ results, promptTokens, promptTokenCount, pairwiseComparisons }) {
+function ResultsDisplay({ results, pairwiseComparisons, commonTokenIds, promptTokenCount }) {
   const [activeSeed, setActiveSeed] = useState(null);
   const [viewMode, setViewMode] = useState('columns');
 
   const selectedSeeds = results?.map(r => r.seed) || [];
-
-  const commonTokenSet = useMemo(() => {
-    if (!results || results.length === 0) return new Set();
-    
-    const generatedTokensList = results.map(r => 
-      new Set(r.tokens.slice(promptTokenCount))
-    );
-    
-    if (generatedTokensList.length === 0) return new Set();
-    
-    const intersection = new Set(generatedTokensList[0]);
-    for (let i = 1; i < generatedTokensList.length; i++) {
-      for (const token of intersection) {
-        if (!generatedTokensList[i].has(token)) {
-          intersection.delete(token);
-        }
-      }
-    }
-    
-    return intersection;
-  }, [results, promptTokenCount]);
 
   if (!results || results.length === 0) return null;
 
@@ -297,7 +340,7 @@ function ResultsDisplay({ results, promptTokens, promptTokenCount, pairwiseCompa
         </div>
 
         <div className="mb-4 p-3 bg-blue-50 rounded-lg border border-blue-100">
-          <div className="flex items-center gap-4 text-sm">
+          <div className="flex flex-wrap items-center gap-6 text-sm">
             <div className="flex items-center gap-2">
               <span className="inline-block w-4 h-4 bg-slate-100 border border-slate-300 rounded"></span>
               <span className="text-slate-600">Prompt</span>
@@ -312,7 +355,7 @@ function ResultsDisplay({ results, promptTokens, promptTokenCount, pairwiseCompa
             </div>
             <div className="flex items-center gap-2">
               <span className="text-slate-500">
-                所有结果共有的生成 Token: <strong className="text-blue-600">{commonTokenSet.size}</strong> 个
+                所有结果共有的生成 Token ID: <strong className="text-blue-600">{commonTokenIds?.length || 0}</strong> 个
               </span>
             </div>
           </div>
@@ -324,8 +367,6 @@ function ResultsDisplay({ results, promptTokens, promptTokenCount, pairwiseCompa
               <ResultColumn
                 key={result.seed}
                 result={result}
-                promptTokenCount={promptTokenCount}
-                commonTokenSet={commonTokenSet}
                 isActive={activeSeed === result.seed}
                 onClick={() => setActiveSeed(activeSeed === result.seed ? null : result.seed)}
               />
@@ -338,7 +379,6 @@ function ResultsDisplay({ results, promptTokens, promptTokenCount, pairwiseCompa
             results={results}
             pairwiseComparisons={pairwiseComparisons}
             selectedSeeds={selectedSeeds}
-            promptTokenCount={promptTokenCount}
           />
         )}
       </div>
