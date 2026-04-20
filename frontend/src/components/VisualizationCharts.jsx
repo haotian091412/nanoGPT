@@ -6,7 +6,7 @@ function VisualizationCharts({ results, pairwiseComparisons }) {
     if (!results || results.length === 0) return null;
 
     const seeds = results.map(r => `Seed ${r.seed}`);
-    const totalTokens = results.map(r => r.tokens.length);
+    const totalTokens = results.map(r => r.token_ids.length);
     const generatedTokens = results.map(r => r.generated_token_count);
     const promptTokens = results.map(r => r.prompt_token_count);
 
