@@ -11,27 +11,31 @@ from model import GPTConfig, GPT
 from generation_monitor import GenerationMonitor
 
 # -----------------------------------------------------------------------------
-init_from = 'gpt2' # either 'resume' (from an out_dir) or a gpt2 variant (e.g. 'gpt2-xl')
-out_dir = 'out' # ignored if init_from is not 'resume'
-start = "\n" # or "<|endoftext|>" or etc. Can also specify a file, use as: "FILE:prompt.txt"
-num_samples = 1 # number of samples to draw
-max_new_tokens = 200 # number of tokens generated in each sample
-temperature = 0.8 # 1.0 = no change, < 1.0 = less random, > 1.0 = more random, in predictions
-top_k = 200 # retain only the top_k most likely tokens, clamp others to have 0 probability
-seed = 1337
-device = 'cpu' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1', etc.
-dtype = 'float32' # 'float32' or 'bfloat16' or 'float16'
-compile = False # use PyTorch 2.0 to compile the model to be faster
+# Configuration - you can modify these values directly
+# -----------------------------------------------------------------------------
+init_from = 'gpt2' # Options: 'gpt2', 'gpt2-medium', 'gpt2-large', 'gpt2-xl', or 'resume' (from out_dir)
+out_dir = 'out' # Only used if init_from = 'resume'
+start = "\n" # Starting prompt, or use "FILE:prompt.txt" to read from file
+num_samples = 1 # Number of samples to generate
+max_new_tokens = 200 # Number of tokens to generate per sample
+temperature = 0.8 # 1.0 = more random, < 1.0 = more deterministic
+top_k = 200 # Only sample from top_k most likely tokens
+seed = 1337 # Random seed for reproducibility
+device = 'cpu' # Use 'cuda' if you have NVIDIA GPU with CUDA installed
+dtype = 'float32' # Use 'bfloat16' or 'float16' on GPU for faster inference
+compile = False # PyTorch 2.0 optimization (requires PyTorch >= 2.0)
 
 # Monitoring configuration
-ngram_size = 4
-repetition_threshold = 3
-entropy_window_size = 10
-entropy_drop_threshold = 0.5
-min_entropy_threshold = 1.0
-output_json = "monitoring_output.json"
+ngram_size = 4 # N-gram size for repetition detection
+repetition_threshold = 3 # Number of consecutive n-gram repeats to trigger warning
+entropy_window_size = 10 # Window size for entropy anomaly detection
+entropy_drop_threshold = 0.5 # Relative entropy drop to trigger anomaly (0.5 = 50% drop)
+min_entropy_threshold = 1.0 # Minimum entropy below which is considered anomalous
+output_json = "monitoring_output.json" # Output file for monitoring data
 
-exec(open('configurator.py').read()) # overrides from command line or config file
+# Note: To use command-line overrides, uncomment the line below
+# and run with arguments like: python sample_with_monitoring.py --max_new_tokens=500
+# exec(open('configurator.py').read())
 # -----------------------------------------------------------------------------
 
 torch.manual_seed(seed)
